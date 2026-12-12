@@ -220,3 +220,53 @@ export async function mintCat(
   }, session.sessionToken);
   return { raw: r.token, type: CAT_TOKEN_TYPE };
 }
+
+export interface SigningKey {
+  issuer: string;
+  /** ES256 public key, SPKI PEM. */
+  publicKeyPem: string;
+}
+
+let signingKey: Promise<SigningKey | null> | null = null;
+
+/**
+ * The public key moat signs tokens with (GET /keys), for validating a token
+ * elsewhere. Null when this moat build has no such endpoint. Fetched once.
+ */
+export function getSigningKey(): Promise<SigningKey | null> {
+  signingKey ??= moatFetch<{ issuer: string; keys: Array<{ alg: string; public_key_pem: string }> }>('/keys')
+    .then((r) => {
+      const key = r.keys.find((k) => k.alg === 'ES256');
+      return key ? { issuer: r.issuer, publicKeyPem: key.public_key_pem } : null;
+    })
+    .catch(() => { signingKey = null; return null; });
+  return signingKey;
+}
+
+export const CATAPULT_URL: string = import.meta.env.VITE_CATAPULT_URL || 'https://quicr.github.io/catapult/';
+
+/**
+ * Link to catapult's web validator with the Validate tab filled in and run:
+ * the token, moat's key, issuer and audience, and a PUBLISH check on
+ * `namespace`. Everything rides in the URL fragment, which the browser never
+ * sends to the server.
+ */
+export function catapultValidateUrl(opts: {
+  token: string;
+  key?: SigningKey | null;
+  issuer?: string;
+  audience: string[];
+  namespace: string;
+  track?: string;
+}): string {
+  const params = new URLSearchParams({ token: opts.token });
+  if (opts.key) params.set('key', opts.key.publicKeyPem);
+  const iss = opts.key?.issuer ?? opts.issuer;
+  if (iss) params.set('iss', iss);
+  if (opts.audience.length) params.set('aud', opts.audience.join('\n'));
+  params.set('action', 'PUBLISH');
+  params.set('namespace', opts.namespace);
+  params.set('track', opts.track ?? 'video');
+  params.set('run', '1');
+  return `${CATAPULT_URL}#validate&${params.toString()}`;
+}
