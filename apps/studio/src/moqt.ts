@@ -117,6 +117,8 @@ export interface StudioBroadcast {
 export interface OpenStudioOptions {
   transport: TransportConfig;
   roomId: string;
+  /** Room namespace; defaults to `studio/<roomId>`. Org rooms live under `orgs/<org>/studio/<slug>`. */
+  roomNamespace?: string[];
   selfId: string;
   displayName?: string;
   publishMedia: boolean;
@@ -174,7 +176,7 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
   });
   const session = connected.session;
 
-  const roomPrefix = ['studio', opts.roomId];
+  const roomPrefix = opts.roomNamespace ?? ['studio', opts.roomId];
   const selfNamespace = [...roomPrefix, opts.selfId];
   const selfNamespaceStr = selfNamespace.join('/');
 

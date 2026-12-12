@@ -1,12 +1,15 @@
 /**
  * Moat token-service client for studio's C4M (CAT) flow.
  *
- * Moat owns identity and rooms: a user signs in (Google ID token or guest),
- * gets a moat session token, then mints a CAT scoped to a room's namespace
- * prefix. Studio rooms are moat rooms whose prefix is `studio/<slug>` — the
- * CAT then covers `studio/<slug>/<selfId>/*`, exactly what openStudioBroadcast
- * publishes and subscribes under.
+ * Moat owns identity, organizations and rooms: a user signs in (Google ID
+ * token or guest), picks an organization, then mints a CAT scoped to a
+ * room's namespace prefix for the relay they connect to. Studio rooms are
+ * moat rooms whose prefix is `orgs/<org>/studio/<slug>` — the CAT then
+ * covers `<prefix>/<selfId>/*`,
+ * exactly what openStudioBroadcast publishes and subscribes under.
  */
+
+import type { CatProfile } from '@moq-web/app-kit';
 
 export const MOAT_URL: string =
   import.meta.env.VITE_MOAT_URL || 'https://api.mocha-net.dev/v2';
@@ -14,10 +17,31 @@ export const GOOGLE_CLIENT_ID: string =
   import.meta.env.VITE_GOOGLE_CLIENT_ID ||
   '671105403127-u8qe711ovdobtgh2hsfb91u6m7k3qgu9.apps.googleusercontent.com';
 
+/**
+ * moat relay per CAT profile. Each relay has its own token format and
+ * audience; a room's token is minted for the relay Studio connects to.
+ */
+const RELAYS: Record<CatProfile, string> = {
+  'c4m-01': import.meta.env.VITE_MOAT_RELAY_CLOUDFLARE || 'cloudflare',
+  'c4m-02': import.meta.env.VITE_MOAT_RELAY_MOQX || 'moqx',
+};
+
+export function relayFor(profile: CatProfile): string {
+  return RELAYS[profile];
+}
+
+/**
+ * Namespace prefix of an org's Studio rooms. Each org has its own
+ * `orgs/<org>/` subtree, so a token for one org's room can never reach
+ * another org's room on a shared relay.
+ */
+export function studioPrefix(org: string): string {
+  return `orgs/${org}/studio/`;
+}
+
 /** CAT token type per draft-ietf-moq-c4m-01 §7.1.1. */
 export const CAT_TOKEN_TYPE = 1;
 
-const STUDIO_PREFIX = 'studio/';
 const SESSION_KEY = 'moq-web:studio:moat-session';
 // Moat rejects session tokens older than 24h; drop ours a little earlier.
 const SESSION_MAX_AGE_MS = 23 * 3_600_000;
@@ -38,12 +62,21 @@ export interface MoatRoom {
   name: string;
   namespace_prefix: string;
   visibility: RoomVisibility;
+  /** Organization the room belongs to (older moat builds omit it). */
+  org?: string;
+  created_at: string;
+}
+
+export interface MoatOrg {
+  name: string;
   created_at: string;
 }
 
 export interface StudioRoom extends MoatRoom {
-  /** Room segment studio uses in its namespace: `studio/<slug>/<selfId>`. */
+  /** Last segment of the room's namespace, used in links (`?room=`). */
   slug: string;
+  /** Room namespace: `orgs/<org>/studio/<slug>`. Studio publishes under `<namespace>/<selfId>`. */
+  namespace: string[];
 }
 
 /** Thrown when moat rejects the session token; the caller should sign in again. */
@@ -108,7 +141,7 @@ export function saveSession(s: MoatSession | null): void {
 
 /** Guest sign-in: moat creates a user with a server-chosen UUID. */
 export async function guestLogin(displayName: string): Promise<MoatSession> {
-  return toSession(await moatFetch<AuthResponse>('/v1/auth/guest', {
+  return toSession(await moatFetch<AuthResponse>('/auth/guest', {
     method: 'POST',
     body: JSON.stringify({ display_name: displayName }),
   }));
@@ -116,18 +149,33 @@ export async function guestLogin(displayName: string): Promise<MoatSession> {
 
 /** Google sign-in: moat verifies the ID token and upserts the user. */
 export async function googleLogin(idToken: string): Promise<MoatSession> {
-  return toSession(await moatFetch<AuthResponse>('/v1/auth/google', {
+  return toSession(await moatFetch<AuthResponse>('/auth/google', {
     method: 'POST',
     headers: { Authorization: `Bearer ${idToken}` },
   }));
 }
 
-/** Studio rooms only: moat rooms whose prefix is exactly `studio/<slug>`. */
-export async function listStudioRooms(): Promise<StudioRoom[]> {
-  const rooms = await moatFetch<MoatRoom[]>('/v1/rooms?limit=1000');
+/** Organizations; every room belongs to one. */
+export async function listOrgs(): Promise<MoatOrg[]> {
+  return moatFetch<MoatOrg[]>('/orgs');
+}
+
+export async function createOrg(session: MoatSession, name: string): Promise<MoatOrg> {
+  return moatFetch<MoatOrg>('/orgs', {
+    method: 'POST',
+    body: JSON.stringify({ name: name.trim() }),
+  }, session.sessionToken);
+}
+
+/** Studio rooms of `org`: moat rooms whose prefix is exactly `<studioPrefix(org)><slug>`. */
+export async function listStudioRooms(org: string): Promise<StudioRoom[]> {
+  const prefix = studioPrefix(org);
+  const rooms = await moatFetch<MoatRoom[]>(`/rooms?limit=1000&org=${encodeURIComponent(org)}`);
   return rooms
-    .filter((r) => r.namespace_prefix.startsWith(STUDIO_PREFIX) && r.visibility !== 'private')
-    .map((r) => ({ ...r, slug: r.namespace_prefix.slice(STUDIO_PREFIX.length) }))
+    // moat filters by org; also drop other orgs' rooms in case it is an older build.
+    .filter((r) => r.org === org)
+    .filter((r) => r.namespace_prefix.startsWith(prefix) && r.visibility !== 'private')
+    .map((r) => ({ ...r, slug: r.namespace_prefix.slice(prefix.length), namespace: r.namespace_prefix.split('/') }))
     .filter((r) => r.slug.length > 0 && !r.slug.includes('/'))
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
@@ -140,25 +188,35 @@ export async function createStudioRoom(
   session: MoatSession,
   name: string,
   visibility: RoomVisibility,
+  org: string,
 ): Promise<StudioRoom> {
   const slug = slugify(name);
   if (!slug) throw new Error('Room name needs at least one letter or digit');
-  const room = await moatFetch<MoatRoom>('/v1/rooms', {
+  const room = await moatFetch<MoatRoom>('/rooms', {
     method: 'POST',
-    body: JSON.stringify({ name: name.trim(), namespace_prefix: `${STUDIO_PREFIX}${slug}`, visibility }),
+    body: JSON.stringify({ name: name.trim(), namespace_prefix: `${studioPrefix(org)}${slug}`, visibility, org }),
   }, session.sessionToken);
-  return { ...room, slug };
+  return { ...room, slug, namespace: room.namespace_prefix.split('/') };
 }
 
 /**
  * Mint a CAT for `room`. Moat auto-joins the user to public rooms (and to
  * sign-in-required rooms for IdP users). Studio always publishes its timeline
- * and catalog, so it asks for publish + subscribe scopes.
+ * and catalog, so it asks for publish + subscribe scopes; `subscriber` is
+ * only for the authorization test, where the relay then refuses PUBLISH.
+ *
+ * `profile` names the relay Studio connects to (`relayFor`): moat mints that
+ * relay's encoding and audience, c4m-01 for Cloudflare, c4m-02 for moqx.
  */
-export async function mintCat(session: MoatSession, room: StudioRoom): Promise<{ raw: string; type: number }> {
-  const r = await moatFetch<{ token: string }>('/v1/token', {
+export async function mintCat(
+  session: MoatSession,
+  room: StudioRoom,
+  profile: CatProfile = 'c4m-01',
+  role: 'pubsub' | 'subscriber' = 'pubsub',
+): Promise<{ raw: string; type: number }> {
+  const r = await moatFetch<{ token: string }>('/token', {
     method: 'POST',
-    body: JSON.stringify({ room_id: room.id, role: 'pubsub' }),
+    body: JSON.stringify({ room_id: room.id, role, relay: relayFor(profile), profile }),
   }, session.sessionToken);
   return { raw: r.token, type: CAT_TOKEN_TYPE };
 }

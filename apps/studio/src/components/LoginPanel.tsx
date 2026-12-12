@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { GlassPanel } from '@moq-web/app-kit';
 import { GOOGLE_CLIENT_ID, googleLogin, guestLogin, type MoatSession } from '../moat';
 
 interface GoogleIdApi {
@@ -74,36 +73,32 @@ export function LoginPanel({ onSignedIn }: LoginPanelProps) {
   };
 
   return (
-    <GlassPanel padding="lg">
-      <div className="ak-stack" style={{ gap: 16, maxWidth: 320, margin: '0 auto', alignItems: 'stretch' }}>
-        <div>
-          <div className="ak-heading">Sign in to join a room</div>
-          <div className="ak-subtle" style={{ fontSize: 12 }}>
-            This relay requires a CAT. Your token is minted per room after you sign in.
-          </div>
+    <div className="st-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div>
+        <div style={{ fontSize: 17, fontWeight: 600 }}>Sign in</div>
+        <div className="st-muted st-small" style={{ marginTop: 2 }}>
+          This relay admits only people with an access token. You get one for each room after you sign in.
         </div>
-        <div ref={googleBtnRef} style={{ minHeight: 44 }} />
-        <div className="ak-subtle" style={{ fontSize: 11, textAlign: 'center' }}>or</div>
-        <div className="ak-row" style={{ gap: 6 }}>
-          <input
-            className="ak-input"
-            placeholder="Display name"
-            value={guestName}
-            onChange={(e) => setGuestName(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') void continueAsGuest(); }}
-            maxLength={64}
-            style={{ flex: 1 }}
-          />
-          <button className="ak-btn ak-btn-ghost" onClick={() => void continueAsGuest()} disabled={busy !== null}>
-            {busy === 'guest' ? 'Signing in…' : 'Continue as guest'}
-          </button>
-        </div>
-        <div className="ak-subtle" style={{ fontSize: 10 }}>
-          Guests can join public rooms only.
-        </div>
-        {busy === 'google' ? <div className="ak-caption">Signing in with Google…</div> : null}
-        {error ? <div className="ak-caption" style={{ color: 'var(--ak-danger)' }}>{error}</div> : null}
       </div>
-    </GlassPanel>
+      <div ref={googleBtnRef} style={{ minHeight: 44 }} />
+      <div className="st-faint st-small" style={{ textAlign: 'center' }}>or</div>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <input
+          className="ak-input"
+          placeholder="Display name"
+          value={guestName}
+          onChange={(e) => setGuestName(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') void continueAsGuest(); }}
+          maxLength={64}
+          style={{ flex: 1 }}
+        />
+        <button className="ak-btn" onClick={() => void continueAsGuest()} disabled={busy !== null}>
+          {busy === 'guest' ? 'Signing in…' : 'Continue as guest'}
+        </button>
+      </div>
+      <div className="st-faint st-small">Guests can join public rooms only.</div>
+      {busy === 'google' ? <div className="st-muted st-small">Signing in with Google…</div> : null}
+      {error ? <div className="st-small" style={{ color: 'var(--st-red)' }}>{error}</div> : null}
+    </div>
   );
 }

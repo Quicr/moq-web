@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { GlassPanel } from '@moq-web/app-kit';
 import {
   createStudioRoom,
   listStudioRooms,
@@ -11,6 +10,8 @@ import {
 
 export interface RoomPickerProps {
   session: MoatSession;
+  /** Organization whose rooms to list and create in. */
+  org: string;
   selected: StudioRoom | null;
   /** Room currently joined (live), if any — picking another room switches to it. */
   liveRoomId: string | null;
@@ -22,7 +23,7 @@ export interface RoomPickerProps {
 }
 
 /** Room directory for C4M mode: pick an existing studio room or create one. */
-export function RoomPicker({ session, selected, liveRoomId, initialSlug, disabled, onSelect, onSignOut }: RoomPickerProps) {
+export function RoomPicker({ session, org, selected, liveRoomId, initialSlug, disabled, onSelect, onSignOut }: RoomPickerProps) {
   const isGuest = session.provider === 'guest';
   const [rooms, setRooms] = useState<StudioRoom[] | null>(null);
   const [name, setName] = useState('');
@@ -36,7 +37,7 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
   const refresh = useCallback(async () => {
     setError(null);
     try {
-      const list = await listStudioRooms();
+      const list = await listStudioRooms(org);
       setRooms(list);
       const slug = preselectRef.current;
       preselectRef.current = null;
@@ -45,7 +46,7 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
     } catch (err) {
       setError((err as Error).message);
     }
-  }, [isGuest, onSelect]);
+  }, [isGuest, onSelect, org]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -53,7 +54,7 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
     setBusy(true);
     setError(null);
     try {
-      const room = await createStudioRoom(session, name, visibility);
+      const room = await createStudioRoom(session, name, visibility, org);
       setName('');
       setRooms((cur) => [room, ...(cur ?? [])]);
       onSelect(room);
@@ -68,63 +69,45 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
   const joinable = (r: StudioRoom) => !(isGuest && r.visibility === 'authenticated');
 
   return (
-    <GlassPanel padding="md">
-      <div className="ak-row-between" style={{ marginBottom: 10 }}>
-        <div>
-          <div className="ak-heading">Rooms</div>
-          <div className="ak-subtle" style={{ fontSize: 11 }}>
-            Signed in as <b>{session.displayName}</b>
-            {isGuest ? ' (guest)' : ` · ${session.email}`}
-          </div>
-        </div>
-        <div className="ak-row" style={{ gap: 6 }}>
-          <button className="ak-btn ak-btn-ghost" onClick={() => void refresh()} disabled={disabled}>Refresh</button>
-          <button className="ak-btn ak-btn-ghost" onClick={onSignOut} disabled={disabled}>Sign out</button>
-        </div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+        <div className="st-section-title" style={{ margin: '0 0 0 4px' }}>Rooms</div>
+        <div className="st-spacer" />
+        <button className="st-text-btn" onClick={() => void refresh()} disabled={disabled}>Refresh</button>
       </div>
 
-      {error ? <div className="ak-caption" style={{ color: 'var(--ak-danger)', marginBottom: 8 }}>{error}</div> : null}
+      {error ? <div className="st-small" style={{ color: 'var(--st-red)', marginLeft: 4 }}>{error}</div> : null}
 
-      <div className="ak-stack" style={{ gap: 4, maxHeight: 220, overflowY: 'auto', marginBottom: 12 }}>
+      <div className="st-list" style={{ maxHeight: 264, overflowY: 'auto' }}>
         {rooms === null ? (
-          <div className="ak-caption">Loading rooms…</div>
+          <div className="st-list-row st-muted">Loading rooms…</div>
         ) : rooms.length === 0 ? (
-          <div className="ak-caption">No rooms yet — create one below.</div>
+          <div className="st-list-row st-muted">No rooms yet. Create one below.</div>
         ) : rooms.map((r) => {
           const active = selected?.id === r.id;
           const ok = joinable(r);
           return (
             <button
               key={r.id}
-              className="ak-row-between"
+              className={`st-list-row${active ? ' selected' : ''}`}
               onClick={() => onSelect(r)}
               disabled={disabled || !ok}
               title={!ok ? 'Sign in with Google to join this room'
-                : liveRoomId && liveRoomId !== r.id ? `Switch to ${r.name}` : `Namespace ${r.namespace_prefix}`}
-              style={{
-                padding: '6px 10px',
-                borderRadius: 6,
-                border: `1px solid ${active ? 'var(--ak-accent)' : 'var(--ak-border)'}`,
-                background: active ? 'var(--ak-accent-soft)' : 'transparent',
-                color: 'var(--ak-fg)',
-                textAlign: 'left',
-                cursor: disabled || !ok ? 'default' : 'pointer',
-                opacity: ok ? 1 : 0.5,
-              }}
+                : liveRoomId && liveRoomId !== r.id ? `Switch to ${r.name}` : r.namespace_prefix}
             >
-              <span>{r.name} <span className="ak-subtle" style={{ fontSize: 10 }}>/{r.slug}</span></span>
-              <span className="ak-row" style={{ gap: 4 }}>
-                {liveRoomId === r.id ? <span className="ak-chip ak-chip-success" style={{ fontSize: 10 }}>live</span> : null}
-                <span className="ak-chip ak-chip-neutral" style={{ fontSize: 10 }}>
-                  {r.visibility === 'authenticated' ? 'sign-in only' : 'public'}
-                </span>
+              <span className="st-check">{active ? '✓' : ''}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span style={{ fontWeight: 500 }}>{r.name}</span>
+                <span className="st-faint st-small" style={{ marginLeft: 6 }}>{r.slug}</span>
               </span>
+              {liveRoomId === r.id ? <span className="st-tag green">Live</span> : null}
+              <span className="st-tag">{r.visibility === 'authenticated' ? 'Sign-in only' : 'Public'}</span>
             </button>
           );
         })}
       </div>
 
-      <div className="ak-row" style={{ gap: 6 }}>
+      <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
         <input
           className="ak-input"
           placeholder="New room name"
@@ -134,21 +117,30 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
           disabled={disabled || busy}
           style={{ flex: 1 }}
         />
-        <select
-          className="ak-input"
-          value={visibility}
-          onChange={(e) => setVisibility(e.target.value as RoomVisibility)}
-          disabled={disabled || busy || isGuest}
-          title={isGuest ? 'Guests can only create public rooms' : 'Who may join'}
-          style={{ width: 'auto' }}
-        >
-          <option value="public">Public</option>
-          <option value="authenticated">Sign-in only</option>
-        </select>
-        <button className="ak-btn ak-btn-primary" onClick={() => void create()} disabled={disabled || busy || !name.trim()}>
+        {isGuest ? (
+          <span className="st-tag" style={{ alignSelf: 'center' }} title="Guests can only create public rooms">Public</span>
+        ) : (
+          <select
+            className="ak-input"
+            value={visibility}
+            onChange={(e) => setVisibility(e.target.value as RoomVisibility)}
+            disabled={disabled || busy}
+            aria-label="Who may join"
+            style={{ width: 'auto' }}
+          >
+            <option value="public">Public</option>
+            <option value="authenticated">Sign-in only</option>
+          </select>
+        )}
+        <button className="ak-btn" onClick={() => void create()} disabled={disabled || busy || !name.trim()}>
           {busy ? 'Creating…' : 'Create'}
         </button>
       </div>
-    </GlassPanel>
+      {isGuest ? (
+        <div className="st-faint st-small" style={{ marginLeft: 4 }}>
+          Guests can create public rooms only. Sign in with Google to create sign-in-only rooms.
+        </div>
+      ) : null}
+    </div>
   );
 }
