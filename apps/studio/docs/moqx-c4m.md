@@ -312,8 +312,14 @@ SPKI=$(openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform d
 # chromium --ignore-certificate-errors-spki-list=$SPKI --webtransport-developer-mode
 ```
 
-The eng-4 test relay runs this way: moqx `main` from `~/moqx-main`, config and self-signed
-cert in `~/moqx-c4m/`, UDP 33446, restarted with `~/moqx-c4m/run.sh <config.yaml>`.
+### The eng-4 test relay
+
+`https://eng-4.us-west-2.m10x.org:33446/`: moqx `main` from `~/moqx-main`, config in
+`~/moqx-c4m/`, UDP 33446, restarted with `~/moqx-c4m/run.sh <config.yaml>`. It uses a Let's
+Encrypt certificate (certbot standalone, HTTP-01 on TCP 80), so browsers need no flags.
+certbot's timer renews it, and the deploy hook
+`/etc/letsencrypt/renewal-hooks/deploy/moqx-c4m.sh` copies the new cert to
+`~/moqx-c4m/le/` and restarts moqx.
 
 ## Issuing tokens with moqx-issuer
 
