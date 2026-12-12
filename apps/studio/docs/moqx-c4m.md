@@ -114,8 +114,8 @@ The steps, as Studio runs them:
 3. **Sign in** with Google or as a guest. Studio stores moat's session token. This is the same as
    the Cloudflare flow.
 4. **Pick an organization, then a room.** Studio lists the selected org's rooms. A room's
-   namespace is `studio/<slug>` in the default org and `orgs/<org>/studio/<slug>` in other orgs
-   (see [Organizations](#organizations)). Below, `<room>` stands for that namespace.
+   namespace is `orgs/<org>/studio/<slug>` (see [Organizations](#organizations)). Below,
+   `<room>` stands for that namespace.
 5. **Join room.** `mintCat(session, room, 'c4m-02')` (`src/moat.ts`) calls
    `POST /v2/token {room_id, role: "pubsub", relay: "moqx", profile: "c4m-02"}`. moat enforces the room's
    visibility (guests: public rooms only; *sign-in only* rooms need Google) and signs a CAT.
@@ -155,8 +155,7 @@ A tagged COSE_Sign1 (CBOR tag 18) signed with ES256:
 ```
 
 - Each namespace field is an **exact** byte-string match. With no trailing `nil`, descendants
-  match too, so `studio/<slug>` covers every participant's `studio/<slug>/<id>` and any track
-  under it.
+  match too, so `<room>` covers every participant's `<room>/<id>` and any track under it.
 - A `subscriber`-role token drops the publish scope. A `publisher`-role token drops the
   subscribe scope.
 - If a room has several namespace scopes, each one gets its own publish and subscribe entries.
@@ -182,10 +181,10 @@ catapult's `c4m_validate` runs the same checks as moqx:
 
 ```sh
 c4m_validate --token cat.b64 --key moat-c4m.pub.pem --aud moqx \
-  --action publish --namespace studio/<slug>/host-abc --track video
+  --action publish --namespace orgs/<org>/studio/<slug>/host-abc --track video
 # VALID
 c4m_validate --token cat.b64 --key moat-c4m.pub.pem --aud moqx \
-  --action publish --namespace studio/other-room/host-abc --track video
+  --action publish --namespace orgs/<org>/studio/other-room/host-abc --track video
 # INVALID
 ```
 
@@ -200,12 +199,14 @@ Rooms are grouped by **organization** (a tenant). The user picks the org in Stud
 and Studio lists only that org's rooms. Orgs are not tied to a relay: an org's rooms can be
 joined through moqx or Cloudflare, and the token request names the relay.
 
-- **Isolation on a shared relay.** Default-org rooms use `studio/<slug>`; every other org's
-  rooms live under `orgs/<org>/studio/<slug>`. A token's scopes cover only its room's
-  namespace, so a token for one org's room cannot publish or subscribe in another org's room,
-  even on the same relay. catapult refuses an `orgs/acme/…` token for `studio/guestroom`.
-- **Default org.** Rooms created before orgs existed belong to the default org (`default` in
-  the API, *Default* in Studio). Nothing was moved or deleted.
+- **Isolation on a shared relay.** An org's rooms live under `orgs/<org>/studio/<slug>`. A
+  token's scopes cover only its room's namespace, so a token for one org's room cannot publish
+  or subscribe in another org's room, even on the same relay. catapult refuses an
+  `orgs/acme/…` token for `orgs/globex/…`.
+- **Every room has an org.** There is no default org: `POST /v2/rooms` requires `org`, and
+  Studio picks the linked or last-used org, else the first one. Migration 009 moves rooms
+  created before orgs into an org named `legacy`; production's old rooms were deleted instead
+  (backup `/opt/moat-v2/moat_v2-before-room-wipe-*.sql`).
 - **Room names** and namespace prefixes are unique per org.
 - **Links.** Studio's *Share* link carries `?org=`, and Studio remembers the last org.
 
@@ -219,7 +220,9 @@ To keep the database from being flooded once Studio is public:
 | Rooms | Any signed-in user, guests included | `MOAT_MAX_ROOMS_PER_USER` (default 10) per account, `MOAT_MAX_ROOMS` (default 1000) in total |
 | Guest accounts | Anyone ("Continue as guest") | No limit yet. Rate-limit `/v2/auth/guest` per IP at the proxy (Caddy) if Studio is opened up widely. |
 
-Create an org (on the moat host, so the admin token never leaves it):
+Create an org with `scripts/create-org.sh <name>` in a moat checkout (untracked; it SSHes to the
+moat host and runs the request there, so the admin token never leaves it), or directly on the
+moat host:
 
 ```sh
 set -a; . /opt/moat-v2/moat-v2.env; set +a
@@ -409,7 +412,7 @@ Each flag has to match the relay config or the room:
 |---|---|
 | `--auth_service studio` | The service name under `services:` in the moqx config. moqx-issuer reads that service's `auth` block for the key. |
 | `--auth_key_id ops` | An `id` under that service's `hmac_keys` (or `es256_keys`, with `--auth_private_key_file`). |
-| `--auth_namespace studio/<slug>/…` | The moat room's namespace: `studio/<slug>`, or `orgs/<org>/studio/<slug>` for an org's room. The last field is the publisher's own name (Studio uses `host-xxxxxx`). |
+| `--auth_namespace orgs/<org>/studio/<slug>/…` | The moat room's namespace. The last field is the publisher's own name (Studio uses `host-xxxxxx`). |
 | `--auth_issuer moqx-ops` | An entry in `issuers`. `moqx-ops` is just a label that marks tokens from moqx-issuer; moat's tokens use `https://api.mocha-net.dev/v2`. |
 | `--auth_audience moqx` | An entry in `audiences`, the same value as the moqx relay's audience in moat's `MOAT_RELAYS`. |
 
@@ -419,7 +422,7 @@ A token for a headless publisher in one Studio room, with the key read from the 
 build/default/moqx-issuer --config /etc/moqx/config.yaml --auth_service studio \
   --auth_key_id ops \
   --auth_actions setup,publish_namespace,publish \
-  --auth_namespace studio/<slug>/bot-1 \
+  --auth_namespace orgs/<org>/studio/<slug>/bot-1 \
   --auth_issuer moqx-ops --auth_audience moqx \
   --auth_ttl_seconds 3600 --auth_output base64
 ```
@@ -430,7 +433,7 @@ A view-only token for a whole room:
 build/default/moqx-issuer --config /etc/moqx/config.yaml --auth_service studio \
   --auth_key_id ops \
   --auth_actions setup,subscribe_namespace,subscribe_tracks,subscribe,fetch \
-  --auth_namespace studio/<slug> \
+  --auth_namespace orgs/<org>/studio/<slug> \
   --auth_issuer moqx-ops --auth_audience moqx --auth_output base64
 ```
 
@@ -439,7 +442,7 @@ Notes:
 - moqx-issuer limits `publish_namespace` and track actions to *exactly* the namespace given
   (the scope ends in `nil`). `subscribe_namespace` and `subscribe_tracks` cover the namespace
   and everything under it. moat's scopes never end in `nil`, so a moat room token covers
-  every participant under `studio/<slug>`. That is why the publisher example above names the
+  every participant under `orgs/<org>/studio/<slug>`. That is why the publisher example above names the
   participant's own namespace.
 - `--auth_output` defaults to `base64:<token>`. Use `base64` for tools that take a bare token,
   such as the e2e harness: `MOQ_AUTH_TOKEN=<token> RUN_E2E=1 pnpm test:e2e`.
@@ -471,14 +474,37 @@ can see why the relay refused it. Results against moqx `main` on eng-4:
 | Mode | What Studio sends | Error card |
 |---|---|---|
 | Token for this room | moat CAT for the selected room | (joins; peers see and hear each other) |
-| Token for another room | moat CAT for a different room | **Not allowed to publish in “room”**: the relay refused PUBLISH on `studio/<room>/<you>`; the token only allows publishing under `studio/<other>`. Raw: `PUBLISH failed: authorization token does not permit action (code 1)` |
+| Token for another room | moat CAT for a different room | **Not allowed to publish in “room”**: the relay refused PUBLISH on `orgs/<org>/studio/<room>/<you>`; the token only allows publishing under the other room. Needs two rooms in the org. Raw: `PUBLISH failed: authorization token does not permit action (code 1)` |
 | Subscribe-only token | moat CAT with `role: subscriber` | **Not allowed to publish in “room”**: the token does not allow publishing anywhere |
 | No token | no `AUTHORIZATION_TOKEN` in SETUP | **Access token required**. moqx closes the connection without a reason; the browser only sees `Connection lost`, so Studio explains it from what it sent. moqx logs `Authorization failed … reason=missing authorization token` |
 
-moqx gives no close code or reason when it refuses SETUP. It resets the setup stream and the
-WebTransport session ends, so the browser cannot tell an unauthorized session from a network
-drop. Studio infers it: if the connection ends during setup, the error card says the token
-was missing or rejected, depending on whether one was sent.
+Why a refused SETUP shows up as "Connection lost": moqx does close the session with
+CLOSE_WEBTRANSPORT_SESSION (code 2, UNAUTHORIZED, empty reason). But proxygen, which moqx uses
+through moxygen, sends STOP_SENDING on the WebTransport CONNECT stream in the same packet,
+before the capsule. Chrome fails the session on the STOP_SENDING and never reads the capsule.
+A Chrome net-log shows the order: `RST_STREAM` (setup stream), `STOP_SENDING` (CONNECT
+stream, H3_NO_ERROR), then the 9-byte capsule with FIN, which arrives after the session has
+already failed.
+
+Studio handles both kinds of relay:
+
+- **Official moqx** (closes at SETUP): the browser only sees `Connection lost`. Studio infers
+  the cause from what it sent: no token gives *Access token required*, a token that was sent
+  gives *The relay rejected your access token*.
+- **moqx with `auth.report_setup_failure_in_requests: true`** (branch `defer-setup-rejection`):
+  - The session is admitted with no grants, and every request is refused with the failure's
+    code and the reason `setup token rejected: <reason>`. Anonymous claims and peer relay
+    tokens don't apply to it.
+  - The session is closed 5 seconds later with the usual SETUP close code.
+  - Studio shows the relay's own reason; Details reads e.g.
+    `PUBLISH failed: setup token rejected: missing authorization token (code 1)`.
+
+  ```yaml
+      auth:
+        enabled: true
+        require_setup_token: true
+        report_setup_failure_in_requests: true
+  ```
 
 Room access is also enforced before any token exists: signed in as a guest, *sign-in only* rooms
 are greyed out, and moat answers `403 this room requires sign-in` if asked for one. Sign in with
@@ -502,7 +528,8 @@ Google to join them.
 | Session refused at SETUP | No CAT sent (*Require C4M* off), or the CAT lacks SETUP (1). Check that moat runs the `c4m-02-profile` build. The Access tab should show **c4m-02** and a *Connect* scope. |
 | Session refused at SETUP, Access tab shows **c4m-01** | moat ignored `profile` (old moat build). It minted a Cloudflare-format token, which moqx refuses. |
 | Session refused at SETUP, Access tab shows **c4m-02** | Wrong key (moqx `es256_keys` is not moat's public key), `aud` not in `audiences`, `iss` not in `issuers`, or the token expired. Run `c4m_validate` with the same key and `--aud` to see which. |
-| Joined, but no peers or media | A request was refused by scope. Check that its namespace is under the room's namespace (`studio/<slug>` or `orgs/<org>/studio/<slug>`), and check the moqx log. |
+| Joined, but no peers or media | A request was refused by scope. Check that its namespace is under the room's namespace (`orgs/<org>/studio/<slug>`), and check the moqx log. |
 | `moat /token: HTTP 403` | The room is *sign-in only* and you are a guest, or the room is private. When creating a room, it can also mean the room quota is reached. |
-| No rooms listed | The selected org has none yet. Pick *Default*, or create a room. Orgs themselves come from the operator. |
+| No rooms listed | The selected org has none yet: create one. Guests can create public rooms only; sign in with Google for sign-in-only rooms. |
+| "No organizations yet" | The operator has not created any; see [Who can create what](#who-can-create-what). |
 | Connection fails before SETUP | TLS: browsers need a publicly trusted certificate on the moqx listener. |
