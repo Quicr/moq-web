@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { CatScopeView, CatView } from '../cat-inspect';
+import { catapultValidateUrl, getSigningKey, type SigningKey } from '../moat';
 
 export interface CatGrantPanelProps {
   cat: CatView;
@@ -43,6 +44,15 @@ const ACTION_LABEL: Record<string, string> = {
 /** What the relay was asked to authorize: the decoded CAT from the last join. */
 export function CatGrantPanel({ cat, raw, roomNamespace, joinNamespace, relayUrl }: CatGrantPanelProps) {
   const [copied, setCopied] = useState(false);
+  const [signingKey, setSigningKey] = useState<SigningKey | null>(null);
+  useEffect(() => { void getSigningKey().then(setSigningKey); }, []);
+  const validateUrl = catapultValidateUrl({
+    token: raw,
+    key: signingKey,
+    issuer: cat.iss,
+    audience: cat.aud,
+    namespace: joinNamespace,
+  });
   const relay = (() => { try { return new URL(relayUrl).host; } catch { return relayUrl; } })();
   const checks = [
     { action: 'PUBLISH', label: 'Publish your camera', ns: joinNamespace },
@@ -113,7 +123,18 @@ export function CatGrantPanel({ cat, raw, roomNamespace, joinNamespace, relayUrl
           rows={5}
           style={{ width: '100%', marginTop: 8, fontSize: 11, boxSizing: 'border-box' }}
         />
-        <button className="ak-btn" onClick={copy} style={{ marginTop: 6 }}>{copied ? 'Copied' : 'Copy'}</button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+          <button className="ak-btn" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+          <a className="st-text-btn" href={validateUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: 'none' }}
+            title="Open catapult's validator with this token, moat's key, issuer and audience, checking PUBLISH on your namespace">
+            Validate in catapult ↗
+          </a>
+        </div>
+        {signingKey ? null : (
+          <div className="st-faint st-small" style={{ marginTop: 4 }}>
+            moat did not provide its public key, so paste it into catapult's Key field to check the signature.
+          </div>
+        )}
       </details>
     </div>
   );
