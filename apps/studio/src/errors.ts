@@ -21,8 +21,9 @@ export interface ErrorContext {
   catRequired: boolean;
   /** Whether a token was sent in SETUP. */
   tokenSent: boolean;
-  /** Room the user tried to join, and the namespace Studio publishes under. */
+  /** Room the user tried to join, its namespace, and the namespace Studio publishes under. */
   room: string;
+  roomNamespace: string;
   selfNamespace: string;
   /** Scopes of the token that was sent, if any. */
   scopes?: CatScopeView[];
@@ -65,7 +66,7 @@ export function explainError(err: unknown, ctx: ErrorContext): StudioError {
   if (err instanceof RequestRejectedError && isUnauthorized(err.errorCode, err.reasonPhrase)) {
     const what = raw.split(' failed')[0] || 'The request';
     const publishing = /PUBLISH/.test(what) && !/SUBSCRIBE/.test(what);
-    const target = publishing ? ctx.selfNamespace : `studio/${ctx.room}`;
+    const target = publishing ? ctx.selfNamespace : ctx.roomNamespace;
     return {
       title: publishing ? `Not allowed to publish in “${ctx.room}”` : `Not allowed to watch “${ctx.room}”`,
       body: `The relay checked your access token and refused ${what} on “${target}”.${grantedSummary(ctx.scopes, publishing)} `

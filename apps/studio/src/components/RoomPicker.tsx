@@ -10,6 +10,8 @@ import {
 
 export interface RoomPickerProps {
   session: MoatSession;
+  /** Organization whose rooms to list and create in. */
+  org: string;
   selected: StudioRoom | null;
   /** Room currently joined (live), if any — picking another room switches to it. */
   liveRoomId: string | null;
@@ -21,7 +23,7 @@ export interface RoomPickerProps {
 }
 
 /** Room directory for C4M mode: pick an existing studio room or create one. */
-export function RoomPicker({ session, selected, liveRoomId, initialSlug, disabled, onSelect, onSignOut }: RoomPickerProps) {
+export function RoomPicker({ session, org, selected, liveRoomId, initialSlug, disabled, onSelect, onSignOut }: RoomPickerProps) {
   const isGuest = session.provider === 'guest';
   const [rooms, setRooms] = useState<StudioRoom[] | null>(null);
   const [name, setName] = useState('');
@@ -35,7 +37,7 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
   const refresh = useCallback(async () => {
     setError(null);
     try {
-      const list = await listStudioRooms();
+      const list = await listStudioRooms(org);
       setRooms(list);
       const slug = preselectRef.current;
       preselectRef.current = null;
@@ -44,7 +46,7 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
     } catch (err) {
       setError((err as Error).message);
     }
-  }, [isGuest, onSelect]);
+  }, [isGuest, onSelect, org]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -52,7 +54,7 @@ export function RoomPicker({ session, selected, liveRoomId, initialSlug, disable
     setBusy(true);
     setError(null);
     try {
-      const room = await createStudioRoom(session, name, visibility);
+      const room = await createStudioRoom(session, name, visibility, org);
       setName('');
       setRooms((cur) => [room, ...(cur ?? [])]);
       onSelect(room);

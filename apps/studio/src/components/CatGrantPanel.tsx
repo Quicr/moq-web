@@ -5,7 +5,9 @@ export interface CatGrantPanelProps {
   cat: CatView;
   /** The CAT as sent (base64url), for copying into c4m_validate. */
   raw: string;
-  /** Namespace Studio publishes under on this join: `studio/<room>/<selfId>`. */
+  /** Room namespace on this join, e.g. `studio/<room>` or `orgs/<org>/studio/<room>`. */
+  roomNamespace: string;
+  /** Namespace Studio publishes under on this join: `<roomNamespace>/<selfId>`. */
   joinNamespace: string;
   /** Relay the CAT was presented to. */
   relayUrl: string;
@@ -39,10 +41,9 @@ const ACTION_LABEL: Record<string, string> = {
 };
 
 /** What the relay was asked to authorize: the decoded CAT from the last join. */
-export function CatGrantPanel({ cat, raw, joinNamespace, relayUrl }: CatGrantPanelProps) {
+export function CatGrantPanel({ cat, raw, roomNamespace, joinNamespace, relayUrl }: CatGrantPanelProps) {
   const [copied, setCopied] = useState(false);
   const relay = (() => { try { return new URL(relayUrl).host; } catch { return relayUrl; } })();
-  const roomNamespace = joinNamespace.split('/').slice(0, 2).join('/');
   const checks = [
     { action: 'PUBLISH', label: 'Publish your camera', ns: joinNamespace },
     { action: 'SUBSCRIBE_NAMESPACE', label: 'See others in the room', ns: roomNamespace },

@@ -24,11 +24,17 @@ import { PeerAudioPlayer } from './audio-player';
 import { explainError, type ErrorContext, type StudioError } from './errors';
 import './studio.css';
 import { openStudioBroadcast, type PeerDvrHandle, type StudioBroadcast, type TimelineEvent } from './moqt';
-import { listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
+import { DEFAULT_ORG, listOrgs, listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
 
 const INITIAL_PARAMS = new URLSearchParams(globalThis.location?.search ?? '');
 const INITIAL_ROOM_ID = INITIAL_PARAMS.get('room') ?? 'default';
 const INITIAL_CONFIG = INITIAL_PARAMS.get('config');
+const ORG_KEY = 'moq-web:studio:org';
+function initialOrg(): string {
+  const fromLink = INITIAL_PARAMS.get('org');
+  if (fromLink) return fromLink;
+  try { return localStorage.getItem(ORG_KEY) || DEFAULT_ORG; } catch { return DEFAULT_ORG; }
+}
 const SELF_ID = `host-${Math.random().toString(36).slice(2, 8)}`;
 const ICON = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
 const MIC_ICON = (
@@ -105,7 +111,7 @@ export function App() {
   const catProfile = catProfileFor(cfg.auth);
   const catRequired = catProfile !== null;
   // Decoded CAT from the last join, shown so the grant is visible.
-  const [lastCat, setLastCat] = useState<{ view: CatView; raw: string; room: string } | null>(null);
+  const [lastCat, setLastCat] = useState<{ view: CatView; raw: string; roomNamespace: string } | null>(null);
   // Deliberately wrong CAT for the next join, to show the relay refusing it.
   const [authzTest, setAuthzTest] = useState<AuthzTest>('normal');
   const [moatSession, setMoatSession] = useState<MoatSession | null>(() => loadSession());
@@ -115,13 +121,29 @@ export function App() {
   const [switchPending, setSwitchPending] = useState(false);
   const [freeRoomId, setFreeRoomId] = useState<string>(INITIAL_ROOM_ID);
   const roomId = catRequired ? (catRoom?.slug ?? '') : freeRoomId;
+  // Organization whose rooms Studio lists (C4M mode). Any org works on any relay.
+  const [org, setOrgState] = useState<string>(initialOrg);
+  const [orgs, setOrgs] = useState<string[]>([DEFAULT_ORG]);
+  const setOrg = useCallback((next: string) => {
+    setOrgState(next);
+    setCatRoom(null);
+    try { localStorage.setItem(ORG_KEY, next); } catch { /* storage unavailable */ }
+  }, []);
+  useEffect(() => {
+    if (!catRequired) return;
+    listOrgs()
+      .then((list) => setOrgs([DEFAULT_ORG, ...list.map((o) => o.name)]))
+      .catch(() => setOrgs([DEFAULT_ORG]));
+  }, [catRequired]);
+  const roomNamespace = catRequired ? (catRoom?.namespace ?? []) : ['studio', freeRoomId];
+  const roomNamespaceStr = roomNamespace.join('/');
   const [status, setStatus] = useState<StatusState>('idle');
   const [error, setError] = useState<StudioError | null>(null);
   const statusRef = useRef<StatusState>('idle');
   statusRef.current = status;
   // What the current join attempt sent, so a failure can be explained.
   const errorCtxRef = useRef<Omit<ErrorContext, 'duringSetup'>>({
-    catRequired: false, tokenSent: false, room: '', selfNamespace: '',
+    catRequired: false, tokenSent: false, room: '', roomNamespace: '', selfNamespace: '',
   });
   const authzTestRef = useRef<AuthzTest>('normal');
   // Keep the first error of an attempt: later ones are usually its fallout.
@@ -197,7 +219,8 @@ export function App() {
     setError(null);
     authzTestRef.current = authzTest;
     errorCtxRef.current = {
-      catRequired, tokenSent: false, room: roomId, selfNamespace: `studio/${roomId}/${SELF_ID}`,
+      catRequired, tokenSent: false, room: catRoom?.name ?? roomId,
+      roomNamespace: roomNamespaceStr, selfNamespace: `${roomNamespaceStr}/${SELF_ID}`,
     };
     setStatus('connecting');
     startedAtRef.current = Date.now();
@@ -210,7 +233,7 @@ export function App() {
         let tokenRoom = catRoom;
         if (authzTest === 'other-room') {
           const guest = moatSession.provider === 'guest';
-          const other = (await listStudioRooms()).find((r) =>
+          const other = (await listStudioRooms(org)).find((r) =>
             r.id !== catRoom.id && !(guest && r.visibility === 'authenticated'));
           if (!other) throw new Error('Authorization test: no other room to borrow a token from');
           tokenRoom = other;
@@ -221,7 +244,7 @@ export function App() {
         }
         let view: CatView | null = null;
         try { view = authToken ? decodeCat(authToken.raw) : null; } catch { /* undecodable */ }
-        setLastCat(view && authToken ? { view, raw: authToken.raw, room: roomId } : null);
+        setLastCat(view && authToken ? { view, raw: authToken.raw, roomNamespace: roomNamespaceStr } : null);
         errorCtxRef.current = { ...errorCtxRef.current, tokenSent: !!authToken, scopes: view?.scopes };
       } else {
         setLastCat(null);
@@ -229,6 +252,7 @@ export function App() {
       const broadcast = await openStudioBroadcast({
         transport: cfg,
         roomId,
+        roomNamespace,
         selfId: SELF_ID,
         publishMedia,
         authToken,
@@ -335,7 +359,7 @@ export function App() {
       fail(err);
       setStatus('error');
     }
-  }, [cfg, disconnect, publishMedia, roomId, catRequired, catProfile, moatSession, catRoom, authzTest, fail]);
+  }, [cfg, disconnect, publishMedia, roomId, roomNamespace, roomNamespaceStr, org, catRequired, catProfile, moatSession, catRoom, authzTest, fail]);
 
   // Picking a room: while live in another room, leave it and join the new one.
   const selectRoom = useCallback((room: StudioRoom) => {
@@ -413,6 +437,8 @@ export function App() {
   const shareRoom = useCallback(() => {
     const url = new URL(globalThis.location.href);
     url.searchParams.set('room', roomId);
+    if (catRequired && org !== DEFAULT_ORG) url.searchParams.set('org', org);
+    else url.searchParams.delete('org');
     const shared = {
       profile: cfg.profile,
       relay: cfg.relay,
@@ -438,7 +464,7 @@ export function App() {
       setShareCopied(true);
       setTimeout(() => setShareCopied(false), 1500);
     }).catch(() => { /* clipboard may be unavailable */ });
-  }, [roomId, cfg, catProfile]);
+  }, [roomId, cfg, catProfile, catRequired, org]);
 
   useEffect(() => {
     if (!roomId) return; // C4M mode before a room is picked: keep ?room= for preselect
@@ -497,7 +523,8 @@ export function App() {
             <CatGrantPanel
               cat={lastCat.view}
               raw={lastCat.raw}
-              joinNamespace={`studio/${lastCat.room}/${SELF_ID}`}
+              roomNamespace={lastCat.roomNamespace}
+              joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
               relayUrl={cfg.relay.relays[0]}
             />
           </div>
@@ -507,8 +534,36 @@ export function App() {
       {catRequired && !moatSession ? <LoginPanel onSignedIn={signIn} /> : null}
 
       {catRequired && moatSession ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="st-section-title">Organization</div>
+          <div className="st-list">
+            <label className="st-list-row">
+              <span style={{ flex: 1 }}>Rooms from</span>
+              <select
+                className="ak-input"
+                value={org}
+                onChange={(e) => setOrg(e.target.value)}
+                disabled={roomLocked}
+                aria-label="Organization"
+                style={{ width: 'auto', minWidth: 160 }}
+              >
+                {(orgs.includes(org) ? orgs : [...orgs, org]).map((o) => (
+                  <option key={o} value={o}>{o === DEFAULT_ORG ? 'Default' : o}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="st-faint st-small" style={{ marginLeft: 4 }}>
+            Organizations are set up by the operator. Rooms work on any relay.
+          </div>
+        </div>
+      ) : null}
+
+      {catRequired && moatSession ? (
         <RoomPicker
+          key={org}
           session={moatSession}
+          org={org}
           selected={catRoom}
           liveRoomId={liveRoomId}
           initialSlug={INITIAL_PARAMS.get('room')}
@@ -659,7 +714,8 @@ export function App() {
               <CatGrantPanel
                 cat={lastCat.view}
                 raw={lastCat.raw}
-                joinNamespace={`studio/${lastCat.room}/${SELF_ID}`}
+                roomNamespace={lastCat.roomNamespace}
+                joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
                 relayUrl={cfg.relay.relays[0]}
               />
             ) : (
