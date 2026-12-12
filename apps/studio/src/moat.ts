@@ -4,8 +4,8 @@
  * Moat owns identity, organizations and rooms: a user signs in (Google ID
  * token or guest), picks an organization, then mints a CAT scoped to a
  * room's namespace prefix for the relay they connect to. Studio rooms are
- * moat rooms whose prefix is `studio/<slug>` (default org) or
- * `orgs/<org>/studio/<slug>` — the CAT then covers `<prefix>/<selfId>/*`,
+ * moat rooms whose prefix is `orgs/<org>/studio/<slug>` — the CAT then
+ * covers `<prefix>/<selfId>/*`,
  * exactly what openStudioBroadcast publishes and subscribes under.
  */
 
@@ -30,16 +30,13 @@ export function relayFor(profile: CatProfile): string {
   return RELAYS[profile];
 }
 
-/** The org rooms belong to when none is picked; it has no namespace of its own. */
-export const DEFAULT_ORG = 'default';
-
 /**
- * Namespace prefix of an org's Studio rooms. Other orgs get their own
+ * Namespace prefix of an org's Studio rooms. Each org has its own
  * `orgs/<org>/` subtree, so a token for one org's room can never reach
  * another org's room on a shared relay.
  */
 export function studioPrefix(org: string): string {
-  return org === DEFAULT_ORG ? 'studio/' : `orgs/${org}/studio/`;
+  return `orgs/${org}/studio/`;
 }
 
 /** CAT token type per draft-ietf-moq-c4m-01 §7.1.1. */
@@ -78,7 +75,7 @@ export interface MoatOrg {
 export interface StudioRoom extends MoatRoom {
   /** Last segment of the room's namespace, used in links (`?room=`). */
   slug: string;
-  /** Room namespace: `studio/<slug>`, or `orgs/<org>/studio/<slug>`. Studio publishes under `<namespace>/<selfId>`. */
+  /** Room namespace: `orgs/<org>/studio/<slug>`. Studio publishes under `<namespace>/<selfId>`. */
   namespace: string[];
 }
 
@@ -158,7 +155,7 @@ export async function googleLogin(idToken: string): Promise<MoatSession> {
   }));
 }
 
-/** Organizations other than the default one. */
+/** Organizations; every room belongs to one. */
 export async function listOrgs(): Promise<MoatOrg[]> {
   return moatFetch<MoatOrg[]>('/orgs');
 }
@@ -176,7 +173,7 @@ export async function listStudioRooms(org: string): Promise<StudioRoom[]> {
   const rooms = await moatFetch<MoatRoom[]>(`/rooms?limit=1000&org=${encodeURIComponent(org)}`);
   return rooms
     // moat filters by org; also drop other orgs' rooms in case it is an older build.
-    .filter((r) => (r.org ?? DEFAULT_ORG) === org)
+    .filter((r) => r.org === org)
     .filter((r) => r.namespace_prefix.startsWith(prefix) && r.visibility !== 'private')
     .map((r) => ({ ...r, slug: r.namespace_prefix.slice(prefix.length), namespace: r.namespace_prefix.split('/') }))
     .filter((r) => r.slug.length > 0 && !r.slug.includes('/'))

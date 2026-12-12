@@ -24,16 +24,17 @@ import { PeerAudioPlayer } from './audio-player';
 import { explainError, type ErrorContext, type StudioError } from './errors';
 import './studio.css';
 import { openStudioBroadcast, type PeerDvrHandle, type StudioBroadcast, type TimelineEvent } from './moqt';
-import { DEFAULT_ORG, listOrgs, listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
+import { listOrgs, listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
 
 const INITIAL_PARAMS = new URLSearchParams(globalThis.location?.search ?? '');
 const INITIAL_ROOM_ID = INITIAL_PARAMS.get('room') ?? 'default';
 const INITIAL_CONFIG = INITIAL_PARAMS.get('config');
 const ORG_KEY = 'moq-web:studio:org';
+/** Org from the link, else the last one used; '' until moat's org list picks one. */
 function initialOrg(): string {
   const fromLink = INITIAL_PARAMS.get('org');
   if (fromLink) return fromLink;
-  try { return localStorage.getItem(ORG_KEY) || DEFAULT_ORG; } catch { return DEFAULT_ORG; }
+  try { return localStorage.getItem(ORG_KEY) || ''; } catch { return ''; }
 }
 const SELF_ID = `host-${Math.random().toString(36).slice(2, 8)}`;
 const ICON = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
@@ -123,17 +124,21 @@ export function App() {
   const roomId = catRequired ? (catRoom?.slug ?? '') : freeRoomId;
   // Organization whose rooms Studio lists (C4M mode). Any org works on any relay.
   const [org, setOrgState] = useState<string>(initialOrg);
-  const [orgs, setOrgs] = useState<string[]>([DEFAULT_ORG]);
+  // null until moat answers; then the orgs the user can pick from.
+  const [orgs, setOrgs] = useState<string[] | null>(null);
   const setOrg = useCallback((next: string) => {
     setOrgState(next);
     setCatRoom(null);
     try { localStorage.setItem(ORG_KEY, next); } catch { /* storage unavailable */ }
   }, []);
   useEffect(() => {
+    if (orgs && orgs.length > 0 && !orgs.includes(org)) setOrg(orgs[0]);
+  }, [orgs, org, setOrg]);
+  useEffect(() => {
     if (!catRequired) return;
     listOrgs()
-      .then((list) => setOrgs([DEFAULT_ORG, ...list.map((o) => o.name)]))
-      .catch(() => setOrgs([DEFAULT_ORG]));
+      .then((list) => setOrgs(list.map((o) => o.name)))
+      .catch(() => setOrgs([]));
   }, [catRequired]);
   const roomNamespace = catRequired ? (catRoom?.namespace ?? []) : ['studio', freeRoomId];
   const roomNamespaceStr = roomNamespace.join('/');
@@ -437,7 +442,7 @@ export function App() {
   const shareRoom = useCallback(() => {
     const url = new URL(globalThis.location.href);
     url.searchParams.set('room', roomId);
-    if (catRequired && org !== DEFAULT_ORG) url.searchParams.set('org', org);
+    if (catRequired && org) url.searchParams.set('org', org);
     else url.searchParams.delete('org');
     const shared = {
       profile: cfg.profile,
@@ -539,27 +544,33 @@ export function App() {
           <div className="st-list">
             <label className="st-list-row">
               <span style={{ flex: 1 }}>Rooms from</span>
-              <select
-                className="ak-input"
-                value={org}
-                onChange={(e) => setOrg(e.target.value)}
-                disabled={roomLocked}
-                aria-label="Organization"
-                style={{ width: 'auto', minWidth: 160 }}
-              >
-                {(orgs.includes(org) ? orgs : [...orgs, org]).map((o) => (
-                  <option key={o} value={o}>{o === DEFAULT_ORG ? 'Default' : o}</option>
-                ))}
-              </select>
+              {orgs === null ? (
+                <span className="st-muted st-small">Loading…</span>
+              ) : orgs.length === 0 ? (
+                <span className="st-muted st-small">None yet</span>
+              ) : (
+                <select
+                  className="ak-input"
+                  value={org}
+                  onChange={(e) => setOrg(e.target.value)}
+                  disabled={roomLocked}
+                  aria-label="Organization"
+                  style={{ width: 'auto', minWidth: 160 }}
+                >
+                  {orgs.map((o) => <option key={o} value={o}>{o}</option>)}
+                </select>
+              )}
             </label>
           </div>
           <div className="st-faint st-small" style={{ marginLeft: 4 }}>
-            Organizations are set up by the operator. Rooms work on any relay.
+            {orgs !== null && orgs.length === 0
+              ? 'No organizations yet. The operator creates them; then rooms can be created here.'
+              : 'Organizations are set up by the operator. Rooms work on any relay.'}
           </div>
         </div>
       ) : null}
 
-      {catRequired && moatSession ? (
+      {catRequired && moatSession && org && orgs?.includes(org) ? (
         <RoomPicker
           key={org}
           session={moatSession}

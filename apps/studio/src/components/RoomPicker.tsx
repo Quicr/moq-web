@@ -117,21 +117,30 @@ export function RoomPicker({ session, org, selected, liveRoomId, initialSlug, di
           disabled={disabled || busy}
           style={{ flex: 1 }}
         />
-        <select
-          className="ak-input"
-          value={visibility}
-          onChange={(e) => setVisibility(e.target.value as RoomVisibility)}
-          disabled={disabled || busy || isGuest}
-          title={isGuest ? 'Guests can only create public rooms' : 'Who may join'}
-          style={{ width: 'auto' }}
-        >
-          <option value="public">Public</option>
-          <option value="authenticated">Sign-in only</option>
-        </select>
+        {isGuest ? (
+          <span className="st-tag" style={{ alignSelf: 'center' }} title="Guests can only create public rooms">Public</span>
+        ) : (
+          <select
+            className="ak-input"
+            value={visibility}
+            onChange={(e) => setVisibility(e.target.value as RoomVisibility)}
+            disabled={disabled || busy}
+            aria-label="Who may join"
+            style={{ width: 'auto' }}
+          >
+            <option value="public">Public</option>
+            <option value="authenticated">Sign-in only</option>
+          </select>
+        )}
         <button className="ak-btn" onClick={() => void create()} disabled={disabled || busy || !name.trim()}>
           {busy ? 'Creating…' : 'Create'}
         </button>
       </div>
+      {isGuest ? (
+        <div className="st-faint st-small" style={{ marginLeft: 4 }}>
+          Guests can create public rooms only. Sign in with Google to create sign-in-only rooms.
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -63,6 +63,25 @@ export function explainError(err: unknown, ctx: ErrorContext): StudioError {
       : { title: 'Could not get an access token', body: `The token service answered HTTP ${status}${detail ? `: ${detail}` : ''}.`, raw };
   }
 
+  // moqx with report_setup_failure_in_requests admits a session whose setup token failed and
+  // refuses each request with the reason, since a browser cannot see a SETUP close reason.
+  const setup = err instanceof RequestRejectedError ? /^setup token rejected: (.*)$/.exec(err.reasonPhrase) : null;
+  if (setup) {
+    const reason = setup[1];
+    if (/^missing/.test(reason)) {
+      return {
+        title: 'Access token required',
+        body: 'The relay only admits sessions that present an access token, and none was sent. Choose “Token for this room” (or turn on “Require C4M”) and join again.',
+        raw,
+      };
+    }
+    return {
+      title: /expired/.test(reason) ? 'Your access token has expired' : 'The relay rejected your access token',
+      body: `The relay checked the token sent when connecting and refused it: ${reason}. Join again to get a fresh token.`,
+      raw,
+    };
+  }
+
   if (err instanceof RequestRejectedError && isUnauthorized(err.errorCode, err.reasonPhrase)) {
     const what = raw.split(' failed')[0] || 'The request';
     const publishing = /PUBLISH/.test(what) && !/SUBSCRIBE/.test(what);
