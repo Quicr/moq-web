@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@moq-web/app-kit": "workspace:*",
+    "@moq-web/cat": "workspace:*",
     "@moq-web/core": "workspace:*",
     "@moq-web/media": "workspace:*",
     "@moq-web/msf": "workspace:*",

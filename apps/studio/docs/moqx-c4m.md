@@ -1,0 +1,440 @@
+# C4M authorization with an openmoq moqx relay
+
+Studio can join rooms on an [openmoq moqx](https://github.com/openmoq/moqx) relay that has
+C4M authorization turned on. moqx checks tokens with
+[catapult](https://github.com/Quicr/catapult), Quicr's C++ library for Common Access Tokens.
+Identity and rooms come from moat, the same as for Cloudflare. The difference is the token
+encoding: moqx reads **draft-ietf-moq-c4m-02** and Cloudflare reads **c4m-01**, so Studio asks
+moat for the profile that matches the relay.
+
+For the Cloudflare credentials, see [cf-tokens.md](cf-tokens.md).
+
+## At a glance
+
+| # | Credential | Looks like | Issued by | Answers | Pasted into Studio? |
+|---|---|---|---|---|---|
+| 1 | Moat session token | opaque string | moat (`/v1/auth/guest`, `/v1/auth/google`) | "Who is this user?" | No, Studio gets it when you sign in |
+| 2 | CAT, profile `c4m-02` | CBOR/COSE, shown decoded in the *C4M authorization* panel | moat (`/v1/token` with `"profile": "c4m-02"`), using #1 | "May this user set up a session, publish and subscribe in this room?" | No, Studio requests it on *Join room* |
+| 3 | moat's ES256 public key | PEM | moat operator | "Did moat sign this CAT?" | No, it goes in the moqx config |
+
+moqx has no relay connection token. The WebTransport URL is used as-is.
+
+## Architecture
+
+```
+┌─ Browser: Studio (apps/studio) ──────────────────────────────────────────────────────────┐
+│ ┌─ UI ─────────────────────┐  ┌─ src/moat.ts ───────────┐  ┌─ src/cat-inspect.ts ──────┐ │
+│ │ LoginPanel · RoomPicker  │  │ guest / Google login    │  │ decode c4m-01 / c4m-02    │ │
+│ │ CatGrantPanel            │  │ listStudioRooms()       │  │ for CatGrantPanel         │ │
+│ │ Settings ▸ Auth / Relay  │  │ mintCat(room, profile)  │  └───────────────────────────┘ │
+│ └──────────────────────────┘  └─────────────────────────┘                                │
+│     │ provider id + CAT                                                                  │
+│ ┌─ @moq-web/app-kit ───────────────────────────────────────────────────────────────────┐ │
+│ │ auth adapters: cloudflare-moq-rs (relay JWT in URL path) · moqx-c4m (URL unchanged)  │ │
+│ │ catProfileFor(): Cloudflare → c4m-01 · moqx → c4m-02 · none → no CAT                 │ │
+│ │ connectMoqtSession({ authToken })                                                    │ │
+│ └──────────────────────────────────────────────────────────────────────────────────────┘ │
+│     │                                                                                    │
+│ ┌─ @moq-web/session ───────────────────────────────────────────────────────────────────┐ │
+│ │ SETUP { AUTHORIZATION_TOKEN: alias USE_VALUE, type 1, CAT bytes }   (draft 16/18/22) │ │
+│ │ then PUBLISH_NAMESPACE · PUBLISH · SUBSCRIBE_NAMESPACE · SUBSCRIBE_TRACKS ·          │ │
+│ │      SUBSCRIBE · FETCH, each checked by the relay                                    │ │
+│ └──────────────────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+        │ HTTPS / JSON                          │ WebTransport over HTTP/3 (QUIC)
+        ▼                                       ▼
+┌─ api.mocha-net.dev ────────────────────┐      ┌─ moqx relay (openmoq main ≥ b870ab3) ────────┐
+│ Caddy: /v2/* → moat-v2 :3201           │      │ listener: QUIC + TLS, WebTransport, any path │
+│ moat                                   │      │ service match: authority + path → "studio"   │
+│  /v2/auth/guest, /v2/auth/google       │      │ AuthTokenVerifier (catapult), at SETUP:      │
+│    (verifies the Google ID token)      │      │   COSE_Sign1 ES256, typ CAT, exp / nbf,      │
+│  /v2/rooms               (Postgres)    │      │   aud ∈ audiences, iss ∈ issuers,            │
+│  /v2/token {room_id, role, profile}    │      │   moqt claim -65537 → granted scopes,        │
+│    membership + visibility check       │      │   needs SETUP (1) if require_setup_token     │
+│    C4mMinter   → c4m-01 (claim 327)    │      │ AuthFilters, on every request:               │
+│    C4m02Minter → c4m-02 (claim -65537) │      │   action + namespace (+ track) must match    │
+│  ES256 signing key                     │      │   a granted scope, else the request fails    │
+└────────────────────────────────────────┘      │ relay core: namespaces, fan-out, cache       │
+                                                └──────────────────────────────────────────────┘
+                 │ ES256 public key, copied once by the operator
+                 └──────────────────────────────► moqx auth.es256_keys (moqx never calls moat)
+
+  Same moat and key, profile c4m-01, aud = relay UID ──► Cloudflare MoQ relay (+ relay JWT in URL)
+```
+
+The parts:
+
+- **Studio** owns the user experience: sign-in, the room directory, and choosing the relay.
+  It never makes authorization decisions. It fetches a CAT and shows what it grants.
+- **app-kit** turns the selected auth provider into connection details. The Cloudflare adapter
+  puts a relay JWT in the URL path. The moqx adapter changes nothing in the URL. Both providers
+  have the CAT carried in SETUP, and `catProfileFor()` picks its encoding.
+- **@moq-web/session** speaks MoQT. It sends the CAT once in SETUP. The token is not repeated
+  per request: moqx pools the SETUP grants for the session.
+- **moat** is the policy decision point. It knows users, rooms, membership and visibility, and
+  turns them into signed scopes. One key and one room model serve both relays; only the
+  encoding differs.
+- **moqx** is the policy enforcement point. catapult checks the token's signature and claims
+  once, at SETUP. moqx's auth filters then check each MoQT request against the scopes. moqx
+  never calls moat: the public key in its config is the only link between them.
+
+## The flow
+
+```
+ Operator, once
+   moat signing key ──openssl ec -pubout──► moat-c4m.pub.pem ──► moqx config auth.es256_keys
+   MOAT_C4M02_AUDIENCE=moqx (moat env)   ─────────────────────► moqx config auth.audiences
+
+ Studio (browser)                         moat                               moqx (catapult)
+   │ Sign in (Google ID token / guest) ──►│
+   │◄──────────── session token (#1) ─────│
+   │ GET /v1/rooms ──────────────────────►│  room directory, studio/<slug>
+   │ POST /v1/token {room_id, role: "pubsub", profile: "c4m-02"}
+   │                    Bearer #1 ───────►│  checks room visibility and membership,
+   │◄──────── CAT (#2), ES256 COSE_Sign1 ─│  signs a c4m-02 CAT for studio/<slug>
+   │
+   │ WebTransport https://<moqx>:<port>/<path> ─────────────────────────────►│ service match
+   │ SETUP  AUTHORIZATION_TOKEN {alias USE_VALUE, type 1, CAT bytes} ───────►│ verify signature, typ, exp, aud;
+   │                                                                         │ needs action SETUP (1)
+   │ PUBLISH_NAMESPACE studio/<slug>/<me> ──────────────────────────────────►│ scope check: action 2
+   │ PUBLISH           studio/<slug>/<me>  video|audio|timeline|catalog ────►│ scope check: action 6
+   │ SUBSCRIBE_NAMESPACE studio/<slug> ─────────────────────────────────────►│ scope check: action 3
+   │ SUBSCRIBE_TRACKS  studio/<slug>/<peer> ────────────────────────────────►│ scope check: action 9
+   │ SUBSCRIBE / FETCH studio/<slug>/<peer> <track> ────────────────────────►│ scope check: actions 4, 7
+```
+
+The steps, as Studio runs them:
+
+1. **Settings → Auth → openmoq moqx (C4M).** This selects the `moqx-c4m` adapter
+   (`packages/app-kit/src/auth/adapters/moqx.ts`). *Require C4M (CAT)* is on by default. The
+   adapter leaves the URL alone. `catProfileFor()` (`packages/app-kit/src/auth/c4m.ts`) returns
+   `c4m-02` for this adapter and `c4m-01` for Cloudflare.
+2. **Settings → Relay.** Set the moqx URL and a draft moqx accepts (16, 18 or 22; see
+   `moqt_versions`).
+3. **Sign in** with Google or as a guest. Studio stores moat's session token. This is the same as
+   the Cloudflare flow.
+4. **Pick or create a room.** Studio rooms are moat rooms whose prefix is `studio/<slug>`.
+5. **Join room.** `mintCat(session, room, 'c4m-02')` (`src/moat.ts`) calls
+   `POST /v1/token {room_id, role: "pubsub", profile: "c4m-02"}`. moat enforces the room's
+   visibility (guests: public rooms only; *sign-in only* rooms need Google) and signs a CAT.
+6. Studio decodes the CAT (`src/cat-inspect.ts`, no signature check) and shows it in the
+   **C4M authorization** panel: profile, `iss`, `sub`, `aud`, expiry and each scope's actions
+   and namespace. This is exactly what the relay is asked to accept.
+7. `connectMoqtSession({ authToken })` puts the CAT in SETUP as `AUTHORIZATION_TOKEN`: alias
+   type `USE_VALUE`, token type `1`, and the CAT's raw CBOR bytes. This works the same on
+   drafts 16, 18 and 22.
+8. moqx verifies the CAT once at SETUP. It then checks every request against the pooled scopes.
+   A request outside them is refused, while the session stays up.
+
+## What moat puts in a c4m-02 CAT
+
+A tagged COSE_Sign1 (CBOR tag 18) signed with ES256:
+
+```
+18([
+  << {1: -7, 16: "CAT"} >>,                  / protected: alg ES256, typ CAT /
+  {},                                        / no kid: catapult tries each ES256 key /
+  << {
+    1: "https://api.mocha-net.dev/v2",       / iss /
+    2: "guest-…@moat.local",                 / sub (moat user email) /
+    3: "moqx",                               / aud = MOAT_C4M02_AUDIENCE /
+    4: 1797101802,                           / exp (moat default lifetime 1 h) /
+    6: 1797098202,                           / iat /
+    -65537: {0: [                            / moqt: key 0 holds the scopes /
+      [[1]],                                 / SETUP /
+      [[2, 6],             [h'studio', h'<slug>']],   / PUBLISH_NAMESPACE, PUBLISH /
+      [[3, 4, 5, 7, 8, 9], [h'studio', h'<slug>']]    / SUBSCRIBE_NAMESPACE, SUBSCRIBE,
+                                                         REQUEST_UPDATE, FETCH,
+                                                         TRACK_STATUS, SUBSCRIBE_TRACKS /
+    ]}
+  } >>,
+  h'<64-byte r||s>'
+])
+```
+
+- Each namespace field is an **exact** byte-string match. With no trailing `nil`, descendants
+  match too, so `studio/<slug>` covers every participant's `studio/<slug>/<id>` and any track
+  under it.
+- A `subscriber`-role token drops the publish scope. A `publisher`-role token drops the
+  subscribe scope.
+- If a room has several namespace scopes, each one gets its own publish and subscribe entries.
+
+### c4m-01 vs c4m-02
+
+| | c4m-01 (Cloudflare) | c4m-02 (moqx / catapult) |
+|---|---|---|
+| `moqt` claim label | `327` | `-65537` (draft-02 private-use placeholder) |
+| `moqt` claim value | `[scope, …]` | `{0: [scope, …]}` |
+| Session admission action | `CLIENT_SETUP = 0` | `SETUP = 1` |
+| `aud` | `[ "<relay>" ]` | `"<audience>"` |
+| Subscriber actions moat grants | 3, 4, 7 | 3, 4, 5, 7, 8, 9 |
+| Token type in SETUP | 1 | 1 |
+
+moqx refuses a c4m-01 token. catapult does not read label 327 as a moqt claim, and moqx refuses
+any claim it does not enforce rather than treating it as a broader grant. Studio's moqx flow
+needs SUBSCRIBE_TRACKS (9), which c4m-01 tokens never grant.
+
+### Checking a token with catapult
+
+catapult's `c4m_validate` runs the same checks as moqx:
+
+```sh
+c4m_validate --token cat.b64 --key moat-c4m.pub.pem --aud moqx \
+  --action publish --namespace studio/<slug>/host-abc --track video
+# VALID
+c4m_validate --token cat.b64 --key moat-c4m.pub.pem --aud moqx \
+  --action publish --namespace studio/other-room/host-abc --track video
+# INVALID
+```
+
+In the moat change, a minted c4m-02 token validated as `VALID` for SETUP, PUBLISH_NAMESPACE,
+PUBLISH, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS, SUBSCRIBE, FETCH and TRACK_STATUS in its room.
+It was `INVALID` for another room, another namespace, a wrong `aud`, a wrong key, and PUBLISH
+with a subscriber-only token.
+
+## Configuring moat
+
+The c4m-02 profile is moat commit `c5e03ab` (branch `c4m-02-profile` on Quicr/moat). It adds
+`profile` to `POST /v2/token` and `/v2/token/anonymous`. `c4m-01` is the default, so existing
+clients and Cloudflare are unaffected.
+
+It is deployed at `https://api.mocha-net.dev/v2`: the `moat-v2` service on chat.mocha-net.dev,
+`/opt/moat-v2`, port 3201 behind Caddy, with `MOAT_C4M02_AUDIENCE=moqx`. Its issuer is
+`https://api.mocha-net.dev/v2` and its public key is `/opt/moat-v2/signing-key-pub.pem`.
+
+| Env | Purpose |
+|---|---|
+| `MOAT_C4M_PRIVATE_KEY` | Existing ES256 signing key. Both profiles use it. |
+| `MOAT_C4M_ISSUER` | `iss` for both profiles. |
+| `MOAT_C4M02_AUDIENCE` | `aud` for c4m-02 tokens, e.g. `moqx`. If unset, moat falls back to `MOAT_C4M_AUDIENCE`, which is the Cloudflare relay ID. Set this variable so a moqx token is never valid for the Cloudflare audience, and the reverse. |
+
+Export the public key for moqx from the moat host:
+
+```sh
+openssl ec -in /opt/moat-v2/signing-key.pem -pubout -out moat-c4m.pub.pem
+# or copy /opt/moat-v2/signing-key-pub.pem, which already holds it
+```
+
+## Configuring moqx
+
+This needs moqx `main` at or after `b870ab3` ("auth: use catapult for C4M tokens", #1118).
+
+```yaml
+listeners:
+  main:
+    udp:
+      socket: { address: "::", port: 4433 }
+    tls:
+      cert_file: /etc/letsencrypt/live/<host>/fullchain.pem   # browsers need a real cert
+      key_file:  /etc/letsencrypt/live/<host>/privkey.pem
+      insecure: false               # required next to cert_file/key_file
+    moqt_versions: [16, 18, 22]
+
+service_defaults:
+  cache:                            # cache and max_subscription_buffer_kb are required
+    enabled: true
+    max_tracks: 100
+    max_groups_per_track: 3
+  auth:
+    max_tokens_per_message: 4
+  max_subscription_buffer_kb: 51200
+
+services:
+  studio:
+    match:
+      - authority: { any: true }
+        path: { prefix: "/" }
+    auth:
+      enabled: true
+      token_type: 1                 # C4M CAT
+      es256_keys:
+        - id: "moat"
+          public_key_file: /etc/moqx/moat-c4m.pub.pem
+      audiences: ["moqx"]           # = MOAT_C4M02_AUDIENCE. Without this, any token with aud is refused
+      issuers: ["https://api.mocha-net.dev/v2"]   # optional; = MOAT_C4M_ISSUER
+      require_setup_token: true     # SETUP must carry a CAT granting SETUP (1)
+      allow_request_token_override: true
+      strict_claims: false          # moat sends sub and iat, which strict mode refuses
+```
+
+Notes:
+
+- moat sends no `kid`. catapult then tries every configured ES256 key, so the `id` above is
+  only a label.
+- Keep `strict_claims: false`. moat includes `sub` and `iat`, which are informational claims
+  that strict mode refuses.
+- To let viewers watch without signing in, add an `anonymous_claim`, e.g.
+  `[{actions: [subscribe_namespace, subscribe_tracks, subscribe, fetch], namespace_match: {prefix: ["studio"]}}]`.
+  Anonymous claims never grant SETUP, so this also needs `require_setup_token: false`.
+
+## Running moqx
+
+Build moqx `main` (Linux; moqx uses a prebuilt moxygen when one is published for the pin):
+
+```sh
+git clone https://github.com/openmoq/moqx.git && cd moqx
+scripts/configure.sh --moxygen prebuilt-with-fallback
+scripts/build.sh                 # → build/default/moqx and build/default/moqx-issuer
+```
+
+Put the files the config names in place:
+
+```sh
+mkdir -p /etc/moqx
+cp moat-c4m.pub.pem /etc/moqx/                       # moat's ES256 public key
+# TLS: a publicly trusted cert for browsers, e.g. Let's Encrypt for the relay host
+```
+
+Check the config, then run:
+
+```sh
+build/default/moqx validate-config --config /etc/moqx/config.yaml
+build/default/moqx --config /etc/moqx/config.yaml --logtostderr
+```
+
+To see auth decisions, raise verbosity, e.g. `-v 2` or
+`--vmodule "AuthFilters=4,Auth=4,MoQSession=2"` (see moqx `RUNNING.md`).
+
+Then in Studio: **Settings → Relay** = `https://<host>:<port>/` with a draft listed in
+`moqt_versions`, and **Settings → Auth** = **openmoq moqx (C4M)**.
+
+### A dev relay without a CA certificate
+
+For a quick test on a host without a public certificate, use a self-signed one and start
+Chromium so it accepts it:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 13 \
+  -subj "/CN=<host>" -addext "subjectAltName=DNS:<host>" -keyout key.pem -out cert.pem
+# Chromium's QUIC stack ignores --ignore-certificate-errors on its own; pin the key:
+SPKI=$(openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der |
+       openssl dgst -sha256 -binary | base64)
+# chromium --ignore-certificate-errors-spki-list=$SPKI --webtransport-developer-mode
+```
+
+The eng-4 test relay runs this way: moqx `main` from `~/moqx-main`, config and self-signed
+cert in `~/moqx-c4m/`, UDP 33446, restarted with `~/moqx-c4m/run.sh <config.yaml>`.
+
+## Issuing tokens with moqx-issuer
+
+moqx ships its own issuer CLI, `moqx-issuer`. It signs c4m-02 tokens with the same encoding
+moat's `c4m-02` profile uses. In this setup the two have different jobs:
+
+| | moat | moqx-issuer |
+|---|---|---|
+| Who gets tokens | End users, after sign-in | Operators, test tools and service accounts |
+| Policy | Rooms, membership, visibility, roles (decided per request) | Whatever the operator types on the command line |
+| Key | ES256 private key on the moat host | An HMAC secret from the relay config, or its own ES256 private key |
+| Used by | Studio (*Join room*) | Headless publishers, the e2e harness (`MOQ_AUTH_TOKEN`), debugging |
+
+They can run against the same relay at once. moqx accepts a token if any configured key
+verifies it, so add a separate key for moqx-issuer next to moat's:
+
+```yaml
+    auth:
+      enabled: true
+      token_type: 1
+      es256_keys:
+        - id: "moat"
+          public_key_file: /etc/moqx/moat-c4m.pub.pem
+      hmac_keys:
+        - id: "ops"                       # moqx-issuer only; keep the secret off the moat host
+          secret: "<long random secret>"
+      audiences: ["moqx"]
+      issuers: ["https://api.mocha-net.dev/v2", "moqx-ops"]
+```
+
+With `issuers` set, every token must carry an `iss` from the list, so pass `--auth_issuer`.
+With `audiences` set, every token must carry a listed `aud`, so pass `--auth_audience`.
+
+Each flag has to match the relay config or the room:
+
+| Flag | Must match |
+|---|---|
+| `--auth_service studio` | The service name under `services:` in the moqx config. moqx-issuer reads that service's `auth` block for the key. |
+| `--auth_key_id ops` | An `id` under that service's `hmac_keys` (or `es256_keys`, with `--auth_private_key_file`). |
+| `--auth_namespace studio/<slug>/…` | The moat room's namespace. `<slug>` is the room slug, e.g. `studio/guestroom`. The last field is the publisher's own name (Studio uses `host-xxxxxx`). |
+| `--auth_issuer moqx-ops` | An entry in `issuers`. `moqx-ops` is just a label that marks tokens from moqx-issuer; moat's tokens use `https://api.mocha-net.dev/v2`. |
+| `--auth_audience moqx` | An entry in `audiences`, the same value as moat's `MOAT_C4M02_AUDIENCE`. |
+
+A token for a headless publisher in one Studio room, with the key read from the relay config:
+
+```sh
+build/default/moqx-issuer --config /etc/moqx/config.yaml --auth_service studio \
+  --auth_key_id ops \
+  --auth_actions setup,publish_namespace,publish \
+  --auth_namespace studio/<slug>/bot-1 \
+  --auth_issuer moqx-ops --auth_audience moqx \
+  --auth_ttl_seconds 3600 --auth_output base64
+```
+
+A view-only token for a whole room:
+
+```sh
+build/default/moqx-issuer --config /etc/moqx/config.yaml --auth_service studio \
+  --auth_key_id ops \
+  --auth_actions setup,subscribe_namespace,subscribe_tracks,subscribe,fetch \
+  --auth_namespace studio/<slug> \
+  --auth_issuer moqx-ops --auth_audience moqx --auth_output base64
+```
+
+Notes:
+
+- moqx-issuer limits `publish_namespace` and track actions to *exactly* the namespace given
+  (the scope ends in `nil`). `subscribe_namespace` and `subscribe_tracks` cover the namespace
+  and everything under it. moat's scopes never end in `nil`, so a moat room token covers
+  every participant under `studio/<slug>`. That is why the publisher example above names the
+  participant's own namespace.
+- `--auth_output` defaults to `base64:<token>`. Use `base64` for tools that take a bare token,
+  such as the e2e harness: `MOQ_AUTH_TOKEN=<token> RUN_E2E=1 pnpm test:e2e`.
+- Check any token, from either issuer, with catapult's `c4m_validate` (see above) before
+  blaming the relay.
+- Studio always gets its token from moat; there is no field to paste a moqx-issuer token.
+  That keeps user authorization in one place: moat decides, moqx enforces.
+
+## Seeing the token and showing authorization fail
+
+After **Join room**, the **C4M authorization** panel shows:
+
+- the token's profile, `iss`, `sub` (your moat user; your Google email when signed in with
+  Google), `aud` and expiry;
+- **granted / not granted** for the two requests Studio cannot work without:
+  `PUBLISH studio/<room>/<you>` and `SUBSCRIBE_NAMESPACE studio/<room>`;
+- every scope with its actions and namespace;
+- **Raw token**: the base64url CAT as sent, with *Copy*, ready for `c4m_validate`.
+
+The **Authorization test** panel (under the room list once signed in) picks a deliberately
+wrong token for the next join. Results against moqx `main` on eng-4:
+
+| Mode | What Studio sends | Panel | Relay result |
+|---|---|---|---|
+| Token for this room | moat CAT for the selected room | both granted | Joins; peers see each other |
+| Token for another room | moat CAT for a different room | both not granted | SETUP passes (setup has no namespace), then `PUBLISH failed: authorization token does not permit action (code 1)` |
+| Subscribe-only token | moat CAT with `role: subscriber` | PUBLISH not granted | `PUBLISH failed: authorization token does not permit action (code 1)` |
+| No token | no `AUTHORIZATION_TOKEN` in SETUP | (no token) | Session closed; moqx logs `Authorization failed … reason=missing authorization token` |
+
+Room access is also enforced before any token exists: signed in as a guest, *sign-in only* rooms
+are greyed out, and moat answers `403 this room requires sign-in` if asked for one. Sign in with
+Google to join them.
+
+## Which settings do I need?
+
+| Setup | Auth provider | What you do in Studio |
+|---|---|---|
+| moqx, auth off | none | Type a room name, click **Go live** |
+| moqx, auth on | **openmoq moqx (C4M)**, *Require C4M* on | Sign in, pick or create a room, click **Join room** |
+| moqx, auth on, demo refusal | **openmoq moqx (C4M)**, *Require C4M* off | **Go live**, and the relay refuses SETUP |
+| Cloudflare | **Cloudflare moq-rs** | See [cf-tokens.md](cf-tokens.md) |
+
+*Share* links carry the moqx provider with C4M on. A recipient signs in and gets their own CAT.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Session refused at SETUP | No CAT sent (*Require C4M* off), or the CAT lacks SETUP (1). Check that moat runs the `c4m-02-profile` build. The panel should show **c4m-02** and a `SETUP` scope. |
+| Session refused at SETUP, panel shows **c4m-01** | moat ignored `profile` (old moat build). It minted a Cloudflare-format token, which moqx refuses. |
+| Session refused at SETUP, panel shows **c4m-02** | Wrong key (moqx `es256_keys` is not moat's public key), `aud` not in `audiences`, `iss` not in `issuers`, or the token expired. Run `c4m_validate` with the same key and `--aud` to see which. |
+| Joined, but no peers or media | A request was refused by scope. Check that its namespace is under `studio/<slug>`, and check the moqx log. |
+| `moat /v1/token: HTTP 403` | The room is *sign-in only* and you are a guest, or the room is private. |
+| Connection fails before SETUP | TLS: browsers need a publicly trusted certificate on the moqx listener. |

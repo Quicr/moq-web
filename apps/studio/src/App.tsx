@@ -3,7 +3,7 @@ import {
   AppShell,
   GlassPanel,
   StatusDot,
-  isCloudflareCatEnabled,
+  catProfileFor,
   useTransportActions,
   useTransportConfig,
   type GroupPtsPoint,
@@ -17,8 +17,11 @@ import { EventComposer } from './components/EventComposer';
 import { PeerDvrPanel } from './components/PeerDvrPanel';
 import { LoginPanel } from './components/LoginPanel';
 import { RoomPicker } from './components/RoomPicker';
+import { CatGrantPanel } from './components/CatGrantPanel';
+import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
+import { decodeCat, type CatView } from './cat-inspect';
 import { openStudioBroadcast, type PeerDvrHandle, type StudioBroadcast, type TimelineEvent } from './moqt';
-import { loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
+import { listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
 
 const INITIAL_PARAMS = new URLSearchParams(globalThis.location?.search ?? '');
 const INITIAL_ROOM_ID = INITIAL_PARAMS.get('room') ?? 'default';
@@ -76,7 +79,13 @@ export function App() {
 
   // C4M mode: the relay requires a CAT, so identity + rooms come from moat
   // (sign-in gate, room directory) instead of the free-text room field.
-  const catRequired = isCloudflareCatEnabled(cfg.auth);
+  // The profile follows the relay: c4m-01 for Cloudflare, c4m-02 for moqx.
+  const catProfile = catProfileFor(cfg.auth);
+  const catRequired = catProfile !== null;
+  // Decoded CAT from the last join, shown so the grant is visible.
+  const [lastCat, setLastCat] = useState<{ view: CatView; raw: string; room: string } | null>(null);
+  // Deliberately wrong CAT for the next join, to show the relay refusing it.
+  const [authzTest, setAuthzTest] = useState<AuthzTest>('normal');
   const [moatSession, setMoatSession] = useState<MoatSession | null>(() => loadSession());
   const [catRoom, setCatRoom] = useState<StudioRoom | null>(null);
   const [liveRoomId, setLiveRoomId] = useState<string | null>(null);
@@ -146,7 +155,24 @@ export function App() {
       if (catRequired) {
         if (!moatSession || !catRoom) throw new Error('Sign in and pick a room first');
         // Fresh CAT per connect: scoped to this room, short-lived (moat default 1h).
-        authToken = await mintCat(moatSession, catRoom);
+        // The authorization test swaps in a wrong one on purpose.
+        let tokenRoom = catRoom;
+        if (authzTest === 'other-room') {
+          const guest = moatSession.provider === 'guest';
+          const other = (await listStudioRooms()).find((r) =>
+            r.id !== catRoom.id && !(guest && r.visibility === 'authenticated'));
+          if (!other) throw new Error('Authorization test: no other room to borrow a token from');
+          tokenRoom = other;
+        }
+        if (authzTest !== 'no-token') {
+          authToken = await mintCat(moatSession, tokenRoom, catProfile,
+            authzTest === 'subscribe-only' ? 'subscriber' : 'pubsub');
+        }
+        let view: CatView | null = null;
+        try { view = authToken ? decodeCat(authToken.raw) : null; } catch { /* undecodable */ }
+        setLastCat(view && authToken ? { view, raw: authToken.raw, room: roomId } : null);
+      } else {
+        setLastCat(null);
       }
       const broadcast = await openStudioBroadcast({
         transport: cfg,
@@ -252,10 +278,11 @@ export function App() {
         saveSession(null);
         setMoatSession(null);
       }
-      setError((err as Error).message);
+      const msg = (err as Error).message;
+      setError(catRequired && authzTest !== 'normal' ? `Authorization test (${authzTest}): ${msg}` : msg);
       setStatus('error');
     }
-  }, [cfg, disconnect, publishMedia, roomId, catRequired, moatSession, catRoom]);
+  }, [cfg, disconnect, publishMedia, roomId, catRequired, catProfile, moatSession, catRoom, authzTest]);
 
   // Picking a room: while live in another room, leave it and join the new one.
   const selectRoom = useCallback((room: StudioRoom) => {
@@ -340,21 +367,24 @@ export function App() {
       subscriber: cfg.subscriber,
       playback: cfg.playback,
       targetLatencyMs: cfg.targetLatencyMs,
-      // C4M rooms: the recipient needs the relay connection token too. It only
-      // selects the relay; without a CAT (sign-in + room) the relay refuses
-      // the session, so the token is only shared when C4M is required.
-      ...(catRequired ? {
+      // C4M rooms: the recipient needs the same auth provider. For Cloudflare
+      // that includes the relay connection token; it only selects the relay,
+      // and without a CAT (sign-in + room) the relay refuses the session, so
+      // the token is only shared when C4M is required. moqx has no relay token.
+      ...(catProfile === 'c4m-01' ? {
         auth: {
           providerId: cfg.auth.providerId,
           providerState: { relayJwt: (cfg.auth.providerState as { relayJwt?: string }).relayJwt, catEnabled: true },
         },
+      } : catProfile === 'c4m-02' ? {
+        auth: { providerId: cfg.auth.providerId, providerState: { catEnabled: true } },
       } : {}),
     };
     url.searchParams.set('config', btoa(JSON.stringify(shared)));
     try {
       void navigator.clipboard.writeText(url.toString());
     } catch { /* clipboard may be unavailable */ }
-  }, [roomId, cfg, catRequired]);
+  }, [roomId, cfg, catProfile]);
 
   useEffect(() => {
     if (!roomId) return; // C4M mode before a room is picked: keep ?room= for preselect
@@ -458,6 +488,17 @@ export function App() {
               disabled={status === 'connecting'}
               onSelect={selectRoom}
               onSignOut={signOut}
+            />
+          ) : null}
+          {catRequired && moatSession ? (
+            <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
+          ) : null}
+          {catRequired && lastCat ? (
+            <CatGrantPanel
+              cat={lastCat.view}
+              raw={lastCat.raw}
+              joinNamespace={`studio/${lastCat.room}/${SELF_ID}`}
+              relayUrl={cfg.relay.relays[0]}
             />
           ) : null}
           {isDraft16 && status === 'ready' ? (

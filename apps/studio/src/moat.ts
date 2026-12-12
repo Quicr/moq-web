@@ -8,6 +8,8 @@
  * publishes and subscribes under.
  */
 
+import type { CatProfile } from '@moq-web/app-kit';
+
 export const MOAT_URL: string =
   import.meta.env.VITE_MOAT_URL || 'https://api.mocha-net.dev/v2';
 export const GOOGLE_CLIENT_ID: string =
@@ -153,12 +155,26 @@ export async function createStudioRoom(
 /**
  * Mint a CAT for `room`. Moat auto-joins the user to public rooms (and to
  * sign-in-required rooms for IdP users). Studio always publishes its timeline
- * and catalog, so it asks for publish + subscribe scopes.
+ * and catalog, so it asks for publish + subscribe scopes; `subscriber` is
+ * only for the authorization test, where the relay then refuses PUBLISH.
+ *
+ * `profile` picks the encoding the relay verifies: `c4m-01` for Cloudflare,
+ * `c4m-02` for moqx (catapult). Moat defaults to c4m-01, so the field is only
+ * sent for c4m-02.
  */
-export async function mintCat(session: MoatSession, room: StudioRoom): Promise<{ raw: string; type: number }> {
+export async function mintCat(
+  session: MoatSession,
+  room: StudioRoom,
+  profile: CatProfile = 'c4m-01',
+  role: 'pubsub' | 'subscriber' = 'pubsub',
+): Promise<{ raw: string; type: number }> {
   const r = await moatFetch<{ token: string }>('/v1/token', {
     method: 'POST',
-    body: JSON.stringify({ room_id: room.id, role: 'pubsub' }),
+    body: JSON.stringify({
+      room_id: room.id,
+      role,
+      ...(profile === 'c4m-01' ? {} : { profile }),
+    }),
   }, session.sessionToken);
   return { raw: r.token, type: CAT_TOKEN_TYPE };
 }

@@ -207,6 +207,9 @@ importers:
       '@moq-web/app-kit':
         specifier: workspace:*
         version: link:../../packages/app-kit
+      '@moq-web/cat':
+        specifier: workspace:*
+        version: link:../../packages/cat
       '@moq-web/core':
         specifier: workspace:*
         version: link:../../packages/core
