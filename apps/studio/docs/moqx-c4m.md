@@ -118,7 +118,7 @@ The steps, as Studio runs them:
    `POST /v1/token {room_id, role: "pubsub", profile: "c4m-02"}`. moat enforces the room's
    visibility (guests: public rooms only; *sign-in only* rooms need Google) and signs a CAT.
 6. Studio decodes the CAT (`src/cat-inspect.ts`, no signature check) and shows it in the
-   **C4M authorization** panel: profile, `iss`, `sub`, `aud`, expiry and each scope's actions
+   inspector's **Access** tab: profile, `iss`, `sub`, `aud`, expiry and each scope's actions
    and namespace. This is exactly what the relay is asked to accept.
 7. `connectMoqtSession({ authToken })` puts the CAT in SETUP as `AUTHORIZATION_TOKEN`: alias
    type `USE_VALUE`, token type `1`, and the CAT's raw CBOR bytes. This works the same on
@@ -400,24 +400,35 @@ Notes:
 
 ## Seeing the token and showing authorization fail
 
-After **Join room**, the **C4M authorization** panel shows:
+Studio has two screens. The **lobby** is where you sign in, pick a room and join. The
+**stage** shows the video tiles and a control bar, with an inspector on the right
+(People · Activity · Access · Media).
 
-- the token's profile, `iss`, `sub` (your moat user; your Google email when signed in with
-  Google), `aud` and expiry;
-- **granted / not granted** for the two requests Studio cannot work without:
-  `PUBLISH studio/<room>/<you>` and `SUBSCRIBE_NAMESPACE studio/<room>`;
-- every scope with its actions and namespace;
+The inspector's **Access** tab shows the token the relay was given:
+
+- **Access in this room**: *Allowed* / *Not allowed* for the two requests Studio cannot work
+  without, `PUBLISH studio/<room>/<you>` and `SUBSCRIBE_NAMESPACE studio/<room>`;
+- **Token**: format (`c4m-02`), issuer, user (`sub`; your Google email when signed in with
+  Google), audience, the relay it was sent to, and expiry;
+- **Scopes**: each namespace with its actions;
 - **Raw token**: the base64url CAT as sent, with *Copy*, ready for `c4m_validate`.
 
-The **Authorization test** panel (under the room list once signed in) picks a deliberately
-wrong token for the next join. Results against moqx `main` on eng-4:
+In the lobby, **Advanced: authorization test** picks a deliberately wrong token for the next
+join. A failed join shows an error card with a plain-language explanation; *Details* shows the
+raw message, and *Token that was sent* opens the same token view as the Access tab, so you
+can see why the relay refused it. Results against moqx `main` on eng-4:
 
-| Mode | What Studio sends | Panel | Relay result |
-|---|---|---|---|
-| Token for this room | moat CAT for the selected room | both granted | Joins; peers see each other |
-| Token for another room | moat CAT for a different room | both not granted | SETUP passes (setup has no namespace), then `PUBLISH failed: authorization token does not permit action (code 1)` |
-| Subscribe-only token | moat CAT with `role: subscriber` | PUBLISH not granted | `PUBLISH failed: authorization token does not permit action (code 1)` |
-| No token | no `AUTHORIZATION_TOKEN` in SETUP | (no token) | Session closed; moqx logs `Authorization failed … reason=missing authorization token` |
+| Mode | What Studio sends | Error card |
+|---|---|---|
+| Token for this room | moat CAT for the selected room | (joins; peers see and hear each other) |
+| Token for another room | moat CAT for a different room | **Not allowed to publish in “room”**: the relay refused PUBLISH on `studio/<room>/<you>`; the token only allows publishing under `studio/<other>`. Raw: `PUBLISH failed: authorization token does not permit action (code 1)` |
+| Subscribe-only token | moat CAT with `role: subscriber` | **Not allowed to publish in “room”**: the token does not allow publishing anywhere |
+| No token | no `AUTHORIZATION_TOKEN` in SETUP | **Access token required**. moqx closes the connection without a reason; the browser only sees `Connection lost`, so Studio explains it from what it sent. moqx logs `Authorization failed … reason=missing authorization token` |
+
+moqx gives no close code or reason when it refuses SETUP. It resets the setup stream and the
+WebTransport session ends, so the browser cannot tell an unauthorized session from a network
+drop. Studio infers it: if the connection ends during setup, the error card says the token
+was missing or rejected, depending on whether one was sent.
 
 Room access is also enforced before any token exists: signed in as a guest, *sign-in only* rooms
 are greyed out, and moat answers `403 this room requires sign-in` if asked for one. Sign in with
@@ -438,9 +449,9 @@ Google to join them.
 
 | Symptom | Likely cause |
 |---|---|
-| Session refused at SETUP | No CAT sent (*Require C4M* off), or the CAT lacks SETUP (1). Check that moat runs the `c4m-02-profile` build. The panel should show **c4m-02** and a `SETUP` scope. |
-| Session refused at SETUP, panel shows **c4m-01** | moat ignored `profile` (old moat build). It minted a Cloudflare-format token, which moqx refuses. |
-| Session refused at SETUP, panel shows **c4m-02** | Wrong key (moqx `es256_keys` is not moat's public key), `aud` not in `audiences`, `iss` not in `issuers`, or the token expired. Run `c4m_validate` with the same key and `--aud` to see which. |
+| Session refused at SETUP | No CAT sent (*Require C4M* off), or the CAT lacks SETUP (1). Check that moat runs the `c4m-02-profile` build. The Access tab should show **c4m-02** and a *Connect* scope. |
+| Session refused at SETUP, Access tab shows **c4m-01** | moat ignored `profile` (old moat build). It minted a Cloudflare-format token, which moqx refuses. |
+| Session refused at SETUP, Access tab shows **c4m-02** | Wrong key (moqx `es256_keys` is not moat's public key), `aud` not in `audiences`, `iss` not in `issuers`, or the token expired. Run `c4m_validate` with the same key and `--aud` to see which. |
 | Joined, but no peers or media | A request was refused by scope. Check that its namespace is under `studio/<slug>`, and check the moqx log. |
 | `moat /v1/token: HTTP 403` | The room is *sign-in only* and you are a guest, or the room is private. |
 | Connection fails before SETUP | TLS: browsers need a publicly trusted certificate on the moqx listener. |

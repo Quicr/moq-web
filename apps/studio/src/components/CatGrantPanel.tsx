@@ -1,4 +1,4 @@
-import { GlassPanel } from '@moq-web/app-kit';
+import { useState } from 'react';
 import type { CatScopeView, CatView } from '../cat-inspect';
 
 export interface CatGrantPanelProps {
@@ -25,81 +25,95 @@ function grants(scopes: CatScopeView[], action: string, ns: string): boolean {
   });
 }
 
+const ACTION_LABEL: Record<string, string> = {
+  SETUP: 'Connect',
+  CLIENT_SETUP: 'Connect',
+  PUBLISH_NAMESPACE: 'Announce',
+  PUBLISH: 'Publish',
+  SUBSCRIBE_NAMESPACE: 'Discover',
+  SUBSCRIBE_TRACKS: 'Follow tracks',
+  SUBSCRIBE: 'Subscribe',
+  FETCH: 'Fetch',
+  TRACK_STATUS: 'Track status',
+  REQUEST_UPDATE: 'Update',
+};
+
 /** What the relay was asked to authorize: the decoded CAT from the last join. */
 export function CatGrantPanel({ cat, raw, joinNamespace, relayUrl }: CatGrantPanelProps) {
+  const [copied, setCopied] = useState(false);
   const relay = (() => { try { return new URL(relayUrl).host; } catch { return relayUrl; } })();
   const roomNamespace = joinNamespace.split('/').slice(0, 2).join('/');
   const checks = [
-    { action: 'PUBLISH', ns: joinNamespace },
-    { action: 'SUBSCRIBE_NAMESPACE', ns: roomNamespace },
+    { action: 'PUBLISH', label: 'Publish your camera', ns: joinNamespace },
+    { action: 'SUBSCRIBE_NAMESPACE', label: 'See others in the room', ns: roomNamespace },
   ].map((c) => ({ ...c, ok: grants(cat.scopes, c.action, c.ns) }));
+  const copy = () => {
+    void navigator.clipboard?.writeText(raw).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+
   return (
-    <GlassPanel padding="md">
-      <div className="ak-row-between" style={{ marginBottom: 8 }}>
-        <div>
-          <div className="ak-heading">C4M authorization</div>
-          <div className="ak-subtle" style={{ fontSize: 11 }}>
-            CAT sent in SETUP to <code>{relay}</code> · {cat.bytes} bytes · {cat.alg}
-          </div>
-        </div>
-        <span className="ak-chip ak-chip-neutral" style={{ fontSize: 10 }}
-          title={cat.profile === 'c4m-02'
-            ? 'draft-02: moqt claim -65537, SETUP = action 1 (moqx / catapult)'
-            : 'draft-01: moqt claim 327, CLIENT_SETUP = action 0 (Cloudflare)'}>
-          {cat.profile}
-        </span>
-      </div>
-      <div className="ak-caption" style={{ fontSize: 11, marginBottom: 8, lineHeight: 1.5 }}>
-        <div>iss <code>{cat.iss ?? '–'}</code></div>
-        <div>sub <code>{cat.sub ?? '–'}</code></div>
-        <div>aud <code>{cat.aud.join(', ') || '–'}</code></div>
-        <div>exp {cat.expiresAt ? new Date(cat.expiresAt).toLocaleTimeString() : '–'}</div>
-      </div>
-      <div className="ak-stack" style={{ gap: 2, marginBottom: 8 }}>
-        {checks.map((c) => (
-          <div key={c.action} className="ak-row" style={{ gap: 6, fontSize: 11 }}>
-            <span className={`ak-chip ${c.ok ? 'ak-chip-success' : 'ak-chip-danger'}`} style={{ fontSize: 10 }}>
-              {c.ok ? 'granted' : 'not granted'}
-            </span>
-            <span>{c.action} <code>{c.ns}</code></span>
-          </div>
-        ))}
-      </div>
-      <div className="ak-stack" style={{ gap: 4 }}>
-        {cat.scopes.map((s, i) => (
-          <div key={i} style={{ padding: '6px 8px', border: '1px solid var(--ak-border)', borderRadius: 6, fontSize: 11 }}>
-            <div className="ak-row" style={{ gap: 4, flexWrap: 'wrap', marginBottom: s.namespace !== null ? 4 : 0 }}>
-              {s.actions.map((a) => (
-                <span key={a} className="ak-chip ak-chip-success" style={{ fontSize: 10 }}>{a}</span>
-              ))}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <section>
+        <div className="st-section-title">Access in this room</div>
+        <div className="st-list">
+          {checks.map((c) => (
+            <div key={c.action} className="st-list-row">
+              <span style={{ flex: 1 }}>
+                <span>{c.label}</span>
+                <span className="st-faint st-mono" style={{ display: 'block', marginTop: 2 }}>{c.action} {c.ns}</span>
+              </span>
+              <span className={`st-tag ${c.ok ? 'green' : 'red'}`}>{c.ok ? 'Allowed' : 'Not allowed'}</span>
             </div>
-            {s.namespace !== null ? (
-              <div className="ak-subtle" style={{ fontSize: 10 }}>
-                namespace <code>{s.namespace}{s.exactLength ? '' : '/…'}</code>
-                {s.track !== null ? <> · track <code>{s.track}</code></> : ' · any track'}
-              </div>
-            ) : (
-              <div className="ak-subtle" style={{ fontSize: 10 }}>session admission</div>
-            )}
-          </div>
-        ))}
-      </div>
-      <details style={{ marginTop: 8, fontSize: 11 }}>
-        <summary className="ak-subtle" style={{ cursor: 'pointer' }}>Raw token (base64url)</summary>
+          ))}
+        </div>
+      </section>
+
+      <section>
+        <div className="st-section-title">Token</div>
+        <div className="st-card" style={{ padding: 14 }}>
+          <dl className="st-kv">
+            <dt>Format</dt><dd>{cat.profile} · {cat.alg} · {cat.bytes} bytes</dd>
+            <dt>Issuer</dt><dd>{cat.iss ?? '–'}</dd>
+            <dt>User</dt><dd>{cat.sub ?? '–'}</dd>
+            <dt>Audience</dt><dd>{cat.aud.join(', ') || '–'}</dd>
+            <dt>Sent to</dt><dd>{relay}</dd>
+            <dt>Expires</dt><dd>{cat.expiresAt ? new Date(cat.expiresAt).toLocaleTimeString() : '–'}</dd>
+          </dl>
+        </div>
+      </section>
+
+      <section>
+        <div className="st-section-title">Scopes</div>
+        <div className="st-list">
+          {cat.scopes.map((s, i) => (
+            <div key={i} className="st-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+              <span className="st-small st-muted">
+                {s.namespace === null ? 'Whole session' : <span className="st-mono">{s.namespace}{s.exactLength ? '' : '/…'}{s.track !== null ? ` · ${s.track}` : ''}</span>}
+              </span>
+              <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {s.actions.map((a) => (
+                  <span key={a} className="st-tag" title={a}>{ACTION_LABEL[a] ?? a}</span>
+                ))}
+              </span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <details className="st-disclosure">
+        <summary>Raw token</summary>
         <textarea
-          className="ak-input ak-input-mono"
+          className="ak-input st-mono"
           readOnly
           value={raw}
-          rows={4}
-          style={{ width: '100%', fontSize: 10, fontFamily: 'monospace', marginTop: 4 }}
+          rows={5}
+          style={{ width: '100%', marginTop: 8, fontSize: 11, boxSizing: 'border-box' }}
         />
-        <button
-          className="ak-btn ak-btn-ghost"
-          onClick={() => { void navigator.clipboard?.writeText(raw).catch(() => {}); }}
-        >
-          Copy
-        </button>
+        <button className="ak-btn" onClick={copy} style={{ marginTop: 6 }}>{copied ? 'Copied' : 'Copy'}</button>
       </details>
-    </GlassPanel>
+    </div>
   );
 }

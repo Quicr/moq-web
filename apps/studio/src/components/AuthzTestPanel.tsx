@@ -1,5 +1,3 @@
-import { GlassPanel } from '@moq-web/app-kit';
-
 /**
  * Which CAT Studio presents on the next join. Anything but `normal` is a
  * deliberate mismatch, to show the relay enforcing the token's scopes.
@@ -10,7 +8,7 @@ const OPTIONS: Array<{ id: AuthzTest; label: string; expect: string }> = [
   {
     id: 'normal',
     label: 'Token for this room',
-    expect: 'moat grants this room: the relay accepts SETUP and every request.',
+    expect: 'Normal join: the token covers this room, so the relay accepts everything.',
   },
   {
     id: 'other-room',
@@ -39,26 +37,23 @@ export interface AuthzTestPanelProps {
 export function AuthzTestPanel({ value, disabled, onChange }: AuthzTestPanelProps) {
   const current = OPTIONS.find((o) => o.id === value) ?? OPTIONS[0];
   return (
-    <GlassPanel padding="md">
-      <div className="ak-heading" style={{ marginBottom: 4 }}>Authorization test</div>
-      <div className="ak-subtle" style={{ fontSize: 11, marginBottom: 8 }}>
-        Applies on the next <b>Join room</b>.
-      </div>
-      <div className="ak-stack" style={{ gap: 4 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div className="st-list">
         {OPTIONS.map((o) => (
-          <label key={o.id} className="ak-row" style={{ gap: 6, fontSize: 12 }}>
+          <label key={o.id} className="st-list-row" style={{ cursor: disabled ? 'default' : 'pointer' }}>
             <input
               type="radio"
               name="authz-test"
               checked={value === o.id}
               onChange={() => onChange(o.id)}
               disabled={disabled}
+              style={{ accentColor: 'var(--st-accent)' }}
             />
-            {o.label}
+            <span style={{ flex: 1 }}>{o.label}</span>
           </label>
         ))}
       </div>
-      <div className="ak-caption" style={{ fontSize: 11, marginTop: 8 }}>Expect: {current.expect}</div>
-    </GlassPanel>
+      <div className="st-muted st-small" style={{ marginLeft: 4, lineHeight: 1.45 }}>{current.expect}</div>
+    </div>
   );
 }

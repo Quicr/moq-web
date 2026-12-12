@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AppShell,
-  GlassPanel,
-  StatusDot,
+  SettingsDialog,
+  ThemeSwitch,
+  Toggle,
   catProfileFor,
   useTransportActions,
   useTransportConfig,
@@ -20,6 +20,9 @@ import { RoomPicker } from './components/RoomPicker';
 import { CatGrantPanel } from './components/CatGrantPanel';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
 import { decodeCat, type CatView } from './cat-inspect';
+import { PeerAudioPlayer } from './audio-player';
+import { explainError, type ErrorContext, type StudioError } from './errors';
+import './studio.css';
 import { openStudioBroadcast, type PeerDvrHandle, type StudioBroadcast, type TimelineEvent } from './moqt';
 import { listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
 
@@ -27,6 +30,25 @@ const INITIAL_PARAMS = new URLSearchParams(globalThis.location?.search ?? '');
 const INITIAL_ROOM_ID = INITIAL_PARAMS.get('room') ?? 'default';
 const INITIAL_CONFIG = INITIAL_PARAMS.get('config');
 const SELF_ID = `host-${Math.random().toString(36).slice(2, 8)}`;
+const ICON = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
+const MIC_ICON = (
+  <svg {...ICON}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
+);
+const MIC_OFF_ICON = (
+  <svg {...ICON}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M4 4l16 16" /></svg>
+);
+const CAMERA_ICON = (
+  <svg {...ICON}><rect x="3" y="6" width="13" height="12" rx="2.5" /><path d="M16 10.5l5-3v9l-5-3" /></svg>
+);
+const CAMERA_OFF_ICON = (
+  <svg {...ICON}><rect x="3" y="6" width="13" height="12" rx="2.5" /><path d="M16 10.5l5-3v9l-5-3M3 3l18 18" /></svg>
+);
+const AUTHZ_TEST_LABEL: Record<AuthzTest, string> = {
+  normal: 'Token for this room',
+  'other-room': 'Token for another room',
+  'subscribe-only': 'Subscribe-only token',
+  'no-token': 'No token',
+};
 
 // Diff two peer-catalog snapshots and describe the change in human-readable
 // form. The subscriber applies MSF deltas internally and re-fires the full
@@ -94,7 +116,29 @@ export function App() {
   const [freeRoomId, setFreeRoomId] = useState<string>(INITIAL_ROOM_ID);
   const roomId = catRequired ? (catRoom?.slug ?? '') : freeRoomId;
   const [status, setStatus] = useState<StatusState>('idle');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<StudioError | null>(null);
+  const statusRef = useRef<StatusState>('idle');
+  statusRef.current = status;
+  // What the current join attempt sent, so a failure can be explained.
+  const errorCtxRef = useRef<Omit<ErrorContext, 'duringSetup'>>({
+    catRequired: false, tokenSent: false, room: '', selfNamespace: '',
+  });
+  const authzTestRef = useRef<AuthzTest>('normal');
+  // Keep the first error of an attempt: later ones are usually its fallout.
+  const fail = useCallback((err: unknown) => {
+    const explained = explainError(err, { ...errorCtxRef.current, duringSetup: statusRef.current !== 'ready' });
+    const test = authzTestRef.current;
+    if (errorCtxRef.current.catRequired && test !== 'normal') {
+      explained.body = `Authorization test “${AUTHZ_TEST_LABEL[test]}”: this failure is expected. ${explained.body}`;
+    }
+    setError((prev) => prev ?? explained);
+  }, []);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => { if (error) globalThis.scrollTo?.({ top: 0, behavior: 'smooth' }); }, [error]);
+  const [inspectorTab, setInspectorTab] = useState<'people' | 'activity' | 'access' | 'media'>('people');
+  const [shareCopied, setShareCopied] = useState(false);
+  const audioRef = useRef<PeerAudioPlayer | null>(null);
+  audioRef.current ??= new PeerAudioPlayer();
   const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [roster, setRoster] = useState<Record<string, RosterEntry>>({});
   const [localStream, setLocalStream] = useState<MediaStream | undefined>(undefined);
@@ -114,6 +158,7 @@ export function App() {
     const r = roomRef.current;
     roomRef.current = null;
     if (r) await r.close();
+    audioRef.current?.stop();
     setLiveRoomId(null);
     setStatus('idle');
     setEntries([]);
@@ -146,8 +191,14 @@ export function App() {
   }, [disconnect]);
 
   const connect = useCallback(async () => {
+    // Called from the Join click: start audio output while the gesture counts.
+    audioRef.current?.resume();
     await disconnect();
     setError(null);
+    authzTestRef.current = authzTest;
+    errorCtxRef.current = {
+      catRequired, tokenSent: false, room: roomId, selfNamespace: `studio/${roomId}/${SELF_ID}`,
+    };
     setStatus('connecting');
     startedAtRef.current = Date.now();
     try {
@@ -171,6 +222,7 @@ export function App() {
         let view: CatView | null = null;
         try { view = authToken ? decodeCat(authToken.raw) : null; } catch { /* undecodable */ }
         setLastCat(view && authToken ? { view, raw: authToken.raw, room: roomId } : null);
+        errorCtxRef.current = { ...errorCtxRef.current, tokenSent: !!authToken, scopes: view?.scopes };
       } else {
         setLastCat(null);
       }
@@ -184,6 +236,7 @@ export function App() {
           setRoster((cur) => ({ ...cur, [peerId]: { peerId, role: 'guest', delivery: 'stream', priority: cfg.publisher.publisherPriority } }));
         },
         onPeerLeft: (peerId) => {
+          audioRef.current?.removePeer(peerId);
           setRoster((cur) => {
             const { [peerId]: _drop, ...rest } = cur;
             void _drop;
@@ -224,8 +277,9 @@ export function App() {
             return next;
           });
         },
-        onPeerAudioData: (_peerId, audio) => {
-          try { audio.close(); } catch { /* noop */ }
+        onPeerAudioData: (peerId, audio) => {
+          if (audioRef.current) audioRef.current.play(peerId, audio);
+          else audio.close();
         },
         onPeerMediaTimeline: (peerId, point) => {
           setPeerTimelines((cur) => {
@@ -257,7 +311,7 @@ export function App() {
           }].slice(-256));
         },
         onError: (err) => {
-          setError(err.message);
+          fail(err);
           setStatus('error');
         },
       });
@@ -278,11 +332,10 @@ export function App() {
         saveSession(null);
         setMoatSession(null);
       }
-      const msg = (err as Error).message;
-      setError(catRequired && authzTest !== 'normal' ? `Authorization test (${authzTest}): ${msg}` : msg);
+      fail(err);
       setStatus('error');
     }
-  }, [cfg, disconnect, publishMedia, roomId, catRequired, catProfile, moatSession, catRoom, authzTest]);
+  }, [cfg, disconnect, publishMedia, roomId, catRequired, catProfile, moatSession, catRoom, authzTest, fail]);
 
   // Picking a room: while live in another room, leave it and join the new one.
   const selectRoom = useCallback((room: StudioRoom) => {
@@ -302,9 +355,9 @@ export function App() {
     try {
       await room.emitEvent({ t: Date.now() - startedAtRef.current, kind, label });
     } catch (err) {
-      setError((err as Error).message);
+      fail(err);
     }
-  }, []);
+  }, [fail]);
 
   const handleToggleMute = useCallback(() => {
     const next = !muted;
@@ -381,9 +434,10 @@ export function App() {
       } : {}),
     };
     url.searchParams.set('config', btoa(JSON.stringify(shared)));
-    try {
-      void navigator.clipboard.writeText(url.toString());
-    } catch { /* clipboard may be unavailable */ }
+    navigator.clipboard?.writeText(url.toString()).then(() => {
+      setShareCopied(true);
+      setTimeout(() => setShareCopied(false), 1500);
+    }).catch(() => { /* clipboard may be unavailable */ });
   }, [roomId, cfg, catProfile]);
 
   useEffect(() => {
@@ -398,127 +452,150 @@ export function App() {
 
   const roomLocked = status === 'ready' || status === 'connecting';
   const canGoLive = !catRequired || (moatSession !== null && catRoom !== null);
+  const live = status === 'ready';
+  const relayHost = (() => { try { return new URL(cfg.relay.relays[0]).host; } catch { return cfg.relay.relays[0]; } })();
+  const relayKind = cfg.auth.providerId === 'moqx-c4m' ? 'moqx' : cfg.auth.providerId === 'cloudflare-moq-rs' ? 'Cloudflare' : 'Relay';
+  const roomLabel = catRequired ? (catRoom?.name ?? null) : freeRoomId;
+  const joinLabel = catRequired ? 'Join room' : 'Go live';
+  const peerCount = Object.keys(roster).filter((id) => id !== SELF_ID).length;
 
-  return (
-    <AppShell
-      title="Studio · watch party"
-      tagline="Live streaming with MSF, event + media timelines. Powered by @moq-web/session."
-      actions={
-        <>
-          <StatusDot state={status} label={
-            status === 'ready' ? `Live · ${SELF_ID}` :
-            status === 'connecting' ? 'Connecting…' :
-            status === 'error' ? 'Error' : 'Idle'
-          }
-            relayUrl={cfg.relay.relays[0]}
-            draft={cfg.relay.draft}
-            error={error}
-          />
-          {catRequired ? (
-            <span className="ak-row" style={{ gap: 6, fontSize: 12 }}>
-              <span className="ak-subtle">Room</span>
-              <b>{catRoom ? catRoom.name : moatSession ? 'pick a room' : 'sign in'}</b>
-            </span>
-          ) : (
-            <label className="ak-row" style={{ gap: 6, fontSize: 12 }}>
-              <span className="ak-subtle">Room</span>
-              <input
-                className="ak-input"
-                style={{ width: 120, fontSize: 12, padding: '4px 8px' }}
-                value={freeRoomId}
-                onChange={(e) => setFreeRoomId(e.target.value.trim() || 'default')}
-                disabled={roomLocked}
-                spellCheck={false}
-                autoCorrect="off"
-                autoCapitalize="off"
-                placeholder="room"
-                title={roomLocked ? 'Disconnect to change the room' : 'Type a room name to join a different room'}
-              />
-            </label>
-          )}
-          <label className="ak-row" style={{ gap: 6, fontSize: 12 }}>
-            <input
-              type="checkbox"
-              checked={publishMedia}
-              onChange={(e) => setPublishMedia(e.target.checked)}
-              disabled={roomLocked}
-            />
-            Publish camera / mic
-          </label>
-          <button
-            className="ak-btn ak-btn-ghost"
-            onClick={shareRoom}
-            title={`Copy https://…?room=${roomId}`}
-          >
-            🔗 Share
-          </button>
-          <button
-            className="ak-btn ak-btn-primary"
-            onClick={() => (status === 'ready' ? void disconnect() : void connect())}
-            disabled={status !== 'ready' && !canGoLive}
-            title={canGoLive ? undefined : 'Sign in and pick a room first'}
-          >
-            {catRequired
-              ? (status === 'ready' ? 'Leave room' : 'Join room')
-              : (status === 'ready' ? 'Stop' : 'Go live')}
-          </button>
-        </>
-      }
-    >
-      <div className="studio-grid" style={{ display: 'grid', gap: 20 }}>
-        <div className="ak-stack">
-          {error ? (
-            <GlassPanel padding="md">
-              <div className="ak-row-between">
-                <div>
-                  <div className="ak-heading" style={{ color: '#f87171', marginBottom: 4 }}>Session error</div>
-                  <div className="ak-subtle" style={{ fontSize: 12 }}>{error}</div>
-                </div>
-                <button className="ak-btn ak-btn-ghost" onClick={() => setError(null)}>Dismiss</button>
-              </div>
-            </GlassPanel>
-          ) : null}
-          {catRequired && !moatSession ? <LoginPanel onSignedIn={signIn} /> : null}
-          {catRequired && moatSession ? (
-            <RoomPicker
-              session={moatSession}
-              selected={catRoom}
-              liveRoomId={liveRoomId}
-              initialSlug={INITIAL_PARAMS.get('room')}
-              disabled={status === 'connecting'}
-              onSelect={selectRoom}
-              onSignOut={signOut}
-            />
-          ) : null}
-          {catRequired && moatSession ? (
-            <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
-          ) : null}
-          {catRequired && lastCat ? (
+  const errorCard = error ? (
+    <div className="st-error" role="alert">
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+        <div style={{ flex: 1 }}>
+          <div className="st-error-title">{error.title}</div>
+          <div className="st-error-body">{error.body}</div>
+        </div>
+        <button className="st-text-btn" onClick={() => setError(null)}>Dismiss</button>
+      </div>
+      {error.raw !== error.body ? (
+        <details className="st-disclosure" style={{ marginTop: 8 }}>
+          <summary>Details</summary>
+          <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>{error.raw}</div>
+        </details>
+      ) : null}
+    </div>
+  ) : null;
+
+  const lobby = (
+    <div className="st-lobby">
+      <div>
+        <h1 className="st-h1">{catRequired && moatSession ? 'Choose a room' : catRequired ? 'Welcome' : 'Go live'}</h1>
+        <p className="st-lede">
+          {relayKind} relay <b>{relayHost}</b> · {cfg.relay.draft}
+          {catRequired ? ' · access token required' : ''}
+          {' '}<button className="st-text-btn" onClick={() => setSettingsOpen(true)}>Change</button>
+        </p>
+      </div>
+
+      {errorCard}
+
+      {error && catRequired && lastCat ? (
+        <details className="st-disclosure">
+          <summary>Token that was sent</summary>
+          <div style={{ marginTop: 10 }}>
             <CatGrantPanel
               cat={lastCat.view}
               raw={lastCat.raw}
               joinNamespace={`studio/${lastCat.room}/${SELF_ID}`}
               relayUrl={cfg.relay.relays[0]}
             />
-          ) : null}
-          {isDraft16 && status === 'ready' ? (
-            <div className="ak-glass" style={{ padding: '8px 12px', fontSize: 12, color: 'var(--ak-fg-muted)' }}>
-              ⚠️ Running on draft-16 — namespace subscribe is unsupported, so peers only discover each other via explicit announcements. Switch to draft-18 for full multi-party discovery.
-            </div>
-          ) : null}
-          <MediaGrid
-            tiles={tiles}
-            localStream={localStream}
-            peerVideoFrames={peerVideoFrames}
-            muted={muted}
-            videoOff={videoOff}
-            onToggleMute={handleToggleMute}
-            onToggleVideo={handleToggleVideo}
-            status={status}
-            dvrPeer={dvrPeer}
-            onToggleDvr={handleToggleDvr}
+          </div>
+        </details>
+      ) : null}
+
+      {catRequired && !moatSession ? <LoginPanel onSignedIn={signIn} /> : null}
+
+      {catRequired && moatSession ? (
+        <RoomPicker
+          session={moatSession}
+          selected={catRoom}
+          liveRoomId={liveRoomId}
+          initialSlug={INITIAL_PARAMS.get('room')}
+          disabled={status === 'connecting'}
+          onSelect={selectRoom}
+          onSignOut={signOut}
+        />
+      ) : null}
+
+      {!catRequired ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="st-section-title">Room</div>
+          <input
+            className="ak-input"
+            value={freeRoomId}
+            onChange={(e) => setFreeRoomId(e.target.value.trim() || 'default')}
+            disabled={roomLocked}
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="off"
+            placeholder="room"
+            style={{ fontSize: 15, padding: '10px 12px' }}
           />
-          {dvrPeer && dvrHandle ? (
+        </div>
+      ) : null}
+
+      {!catRequired || moatSession ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="st-section-title">Options</div>
+          <div className="st-list">
+            <div className="st-list-row">
+              <span style={{ flex: 1 }}>Publish camera and microphone</span>
+              <Toggle checked={publishMedia} onChange={setPublishMedia} ariaLabel="Publish camera and microphone" />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {catRequired && moatSession ? (
+        <details className="st-disclosure">
+          <summary>Advanced: authorization test</summary>
+          <div style={{ marginTop: 10 }}>
+            <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
+          </div>
+        </details>
+      ) : null}
+
+      {!catRequired || moatSession ? (
+        <button
+          className="st-primary-btn"
+          onClick={() => void connect()}
+          disabled={!canGoLive || status === 'connecting'}
+          title={canGoLive ? undefined : 'Pick a room first'}
+        >
+          {status === 'connecting' ? 'Joining…' : joinLabel}
+        </button>
+      ) : null}
+    </div>
+  );
+
+  const inspectorTabs: Array<{ id: typeof inspectorTab; label: string }> = [
+    { id: 'people', label: `People${peerCount ? ` ${peerCount + 1}` : ''}` },
+    { id: 'activity', label: 'Activity' },
+    ...(catRequired ? [{ id: 'access' as const, label: 'Access' }] : []),
+    { id: 'media', label: 'Media' },
+  ];
+
+  const stage = (
+    <div className="st-stage-layout">
+      <div className="st-stage">
+        {error ? <div style={{ padding: '12px 12px 0' }}>{errorCard}</div> : null}
+        {isDraft16 ? (
+          <div className="st-stage-note" style={{ paddingTop: 12 }}>
+            Draft-16 has no namespace subscribe, so peers only find each other through announcements.
+          </div>
+        ) : null}
+        <MediaGrid
+          tiles={tiles}
+          localStream={localStream}
+          peerVideoFrames={peerVideoFrames}
+          muted={muted}
+          videoOff={videoOff}
+          dvrPeer={dvrPeer}
+          onToggleDvr={handleToggleDvr}
+        />
+        {dvrPeer && dvrHandle ? (
+          <div style={{ padding: '0 12px' }}>
             <PeerDvrPanel
               peerId={dvrPeer}
               handle={dvrHandle}
@@ -526,58 +603,141 @@ export function App() {
               liveEdgeMs={(peerTimelines[dvrPeer]?.at(-1)?.ptsMs) ?? 0}
               onClose={() => handleToggleDvr(dvrPeer)}
             />
-          ) : null}
-          <Timeline entries={entries} durationMs={60_000} selfId={SELF_ID} />
-          <EventComposer onEmit={(kind, label) => void emit(kind, label)} disabled={status !== 'ready'} />
-          {totalPeerTracks > 0 ? (
-            <GlassPanel padding="md">
-              <div className="ak-heading" style={{ marginBottom: 8 }}>Peer catalogs</div>
-              <div className="ak-stack" style={{ gap: 8 }}>
-                {Object.entries(peerCatalogs).map(([peerId, catalog]) => (
-                  <div key={peerId} className="ak-glass" style={{ padding: 10 }}>
-                    <div className="ak-caption" style={{ marginBottom: 4 }}>{peerId} · {catalog.tracks.length} tracks</div>
-                    <div className="ak-row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                      {catalog.tracks.map((t, i) => (
-                        <span key={i} className="ak-chip ak-chip-neutral" style={{ fontSize: 10 }}>
-                          {t.name} · {t.packaging}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </GlassPanel>
-          ) : null}
-        </div>
-        <div className="ak-stack">
-          <StreamRoster entries={Object.values(roster)} selfId={SELF_ID} />
-          {catalogLog.length > 0 ? (
-            <GlassPanel padding="md">
-              <div className="ak-heading" style={{ marginBottom: 6 }}>Catalog deltas</div>
-              <div
-                className="ak-stack"
-                style={{
-                  gap: 4,
-                  maxHeight: 220,
-                  overflowY: 'auto',
-                  fontFamily: 'ui-monospace, monospace',
-                  fontSize: 11,
-                }}
-              >
-                {catalogLog.map((e, i) => (
-                  <div key={i} className="ak-row" style={{ gap: 6 }}>
-                    <span className="ak-subtle" style={{ minWidth: 62 }}>
-                      {new Date(e.t).toLocaleTimeString().slice(-8)}
-                    </span>
-                    <span className="ak-chip ak-chip-neutral" style={{ fontSize: 10 }}>{e.peerId}</span>
-                    <span>{e.msg}</span>
-                  </div>
-                ))}
-              </div>
-            </GlassPanel>
-          ) : null}
+          </div>
+        ) : null}
+        <div className="st-controls">
+          <button
+            className={`st-control${muted ? ' off' : ''}`}
+            onClick={handleToggleMute}
+            disabled={!localStream}
+            title={muted ? 'Unmute' : 'Mute'}
+            aria-label={muted ? 'Unmute' : 'Mute'}
+          >
+            {muted ? MIC_OFF_ICON : MIC_ICON}
+          </button>
+          <button
+            className={`st-control${videoOff ? ' off' : ''}`}
+            onClick={handleToggleVideo}
+            disabled={!localStream}
+            title={videoOff ? 'Turn camera on' : 'Turn camera off'}
+            aria-label={videoOff ? 'Turn camera on' : 'Turn camera off'}
+          >
+            {videoOff ? CAMERA_OFF_ICON : CAMERA_ICON}
+          </button>
+          <button className="st-control leave" onClick={() => void disconnect()}>
+            {catRequired ? 'Leave room' : 'Stop'}
+          </button>
         </div>
       </div>
-    </AppShell>
+
+      <aside className="st-inspector">
+        <div className="st-inspector-head">
+          <div className="st-segmented" role="tablist">
+            {inspectorTabs.map((t) => (
+              <button
+                key={t.id}
+                role="tab"
+                aria-selected={inspectorTab === t.id}
+                className={inspectorTab === t.id ? 'active' : ''}
+                onClick={() => setInspectorTab(t.id)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="st-inspector-body">
+          {inspectorTab === 'people' ? <StreamRoster entries={Object.values(roster)} selfId={SELF_ID} /> : null}
+          {inspectorTab === 'activity' ? (
+            <>
+              <EventComposer onEmit={(kind, label) => void emit(kind, label)} disabled={!live} />
+              <Timeline entries={entries} durationMs={60_000} selfId={SELF_ID} />
+            </>
+          ) : null}
+          {inspectorTab === 'access' ? (
+            lastCat ? (
+              <CatGrantPanel
+                cat={lastCat.view}
+                raw={lastCat.raw}
+                joinNamespace={`studio/${lastCat.room}/${SELF_ID}`}
+                relayUrl={cfg.relay.relays[0]}
+              />
+            ) : (
+              <div className="st-muted st-small">No access token was sent on this join.</div>
+            )
+          ) : null}
+          {inspectorTab === 'media' ? (
+            <>
+              <section>
+                <div className="st-section-title">Tracks</div>
+                {totalPeerTracks === 0 ? (
+                  <div className="st-muted st-small" style={{ marginLeft: 4 }}>No peer catalogs yet.</div>
+                ) : (
+                  <div className="st-list">
+                    {Object.entries(peerCatalogs).map(([peerId, catalog]) => (
+                      <div key={peerId} className="st-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <span style={{ fontWeight: 500 }}>{peerId}</span>
+                        <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                          {catalog.tracks.map((t, i) => (
+                            <span key={i} className="st-tag">{t.name} · {t.packaging}</span>
+                          ))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+              {catalogLog.length > 0 ? (
+                <section>
+                  <div className="st-section-title">Catalog changes</div>
+                  <div className="st-list" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                    {catalogLog.map((e, i) => (
+                      <div key={i} className="st-list-row st-small" style={{ gap: 8 }}>
+                        <span className="st-faint st-mono">{new Date(e.t).toLocaleTimeString([], { hour12: false })}</span>
+                        <span style={{ fontWeight: 500 }}>{e.peerId}</span>
+                        <span className="st-muted" style={{ flex: 1 }}>{e.msg}</span>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      </aside>
+    </div>
+  );
+
+  return (
+    <div className="st-app">
+      <header className="st-topbar">
+        <span className="st-brand">Studio</span>
+        <span className="st-topbar-room">
+          <span className={`st-dot ${live ? 'live' : status}`} />
+          {live ? (
+            <>
+              <b>{roomLabel}</b>
+              <span>Live · {SELF_ID}</span>
+            </>
+          ) : status === 'connecting' ? <span>Joining {roomLabel}…</span> : <span>Not connected</span>}
+        </span>
+        <span className="st-spacer" />
+        {live ? (
+          <button className="st-text-btn" onClick={shareRoom} title="Copy a link to this room">
+            {shareCopied ? 'Link copied' : 'Share'}
+          </button>
+        ) : null}
+        {catRequired && moatSession ? (
+          <span className="st-small st-muted" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            {moatSession.displayName}{moatSession.provider === 'guest' ? ' (guest)' : ''}
+            <button className="st-text-btn" onClick={signOut}>Sign out</button>
+          </span>
+        ) : null}
+        <ThemeSwitch />
+        <button className="st-icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Settings" title="Settings">⚙︎</button>
+      </header>
+      {live ? stage : lobby}
+      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+    </div>
   );
 }
