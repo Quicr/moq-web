@@ -18,6 +18,7 @@ import { LoginPanel } from './components/LoginPanel';
 import { RoomPicker } from './components/RoomPicker';
 import { CatGrantPanel } from './components/CatGrantPanel';
 import { TopBar } from './components/TopBar';
+import { OrgPicker } from './components/OrgPicker';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
 import { decodeCat, type CatView } from './cat-inspect';
 import { PeerAudioPlayer } from './audio-player';
@@ -161,9 +162,17 @@ export function App() {
     setCatRoom(null);
     try { localStorage.setItem(ORG_KEY, next); } catch { /* storage unavailable */ }
   }, []);
+  // An org from a link, or one picked before, that no longer exists: pick again.
   useEffect(() => {
-    if (orgs && orgs.length > 0 && !orgs.includes(org)) setOrg(orgs[0]);
-  }, [orgs, org, setOrg]);
+    if (orgs && org && !orgs.includes(org)) {
+      setOrgState('');
+      try { localStorage.removeItem(ORG_KEY); } catch { /* storage unavailable */ }
+    }
+  }, [orgs, org]);
+  const chooseOrg = useCallback(() => {
+    setOrgState('');
+    setCatRoom(null);
+  }, []);
   useEffect(() => {
     if (!catRequired) return;
     listOrgs()
@@ -616,30 +625,42 @@ export function App() {
               Organizations are set up by the operator. Once one exists, its rooms show up here.
             </div>
           </div>
-        ) : org && orgs.includes(org) ? (
-          <RoomPicker
-            key={org}
-            session={moatSession!}
-            org={org}
-            orgs={orgs}
-            onOrgChange={setOrg}
-            selected={catRoom}
-            liveRoomId={liveRoomId}
-            initialSlug={INITIAL_PARAMS.get('room')}
-            disabled={status === 'connecting'}
-            joiningId={status === 'connecting' ? (catRoom?.id ?? null) : null}
-            onSelect={selectRoom}
-            onJoin={joinRoom}
-            onSignOut={signOut}
-          />
+        ) : !org || !orgs.includes(org) ? (
+          <OrgPicker orgs={orgs} onPick={setOrg} />
+        ) : (
+          <>
+            <div className="st-org-bar">
+              <span className="st-room-icon st-org-icon" aria-hidden="true">{org[0]?.toUpperCase()}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span className="st-faint st-small" style={{ display: 'block' }}>Organization</span>
+                <span style={{ fontWeight: 600 }}>{org}</span>
+              </span>
+              <button className="st-small-secondary" onClick={chooseOrg} disabled={status === 'connecting'}>Switch</button>
+            </div>
+            <RoomPicker
+              key={org}
+              session={moatSession!}
+              org={org}
+              selected={catRoom}
+              liveRoomId={liveRoomId}
+              initialSlug={INITIAL_PARAMS.get('room')}
+              disabled={status === 'connecting'}
+              joiningId={status === 'connecting' ? (catRoom?.id ?? null) : null}
+              onSelect={selectRoom}
+              onJoin={joinRoom}
+              onSignOut={signOut}
+            />
+          </>
+        )}
+        {orgs && org && orgs.includes(org) ? mediaSwitch : null}
+        {orgs && org && orgs.includes(org) ? (
+          <details className="st-disclosure st-advanced">
+            <summary>Authorization test</summary>
+            <div style={{ marginTop: 10 }}>
+              <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
+            </div>
+          </details>
         ) : null}
-        {orgs && orgs.length > 0 ? mediaSwitch : null}
-        <details className="st-disclosure st-advanced">
-          <summary>Authorization test</summary>
-          <div style={{ marginTop: 10 }}>
-            <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
-          </div>
-        </details>
         {relayFooter}
       </div>
     );

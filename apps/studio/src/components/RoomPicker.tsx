@@ -18,9 +18,6 @@ export interface RoomPickerProps {
   /** Slug from `?room=` to preselect once the list loads. */
   initialSlug: string | null;
   disabled: boolean;
-  /** Organizations to pick from; the picker shows a menu when there is more than one. */
-  orgs: string[];
-  onOrgChange: (org: string) => void;
   /** Room being joined right now, if any. */
   joiningId: string | null;
   onSelect: (room: StudioRoom) => void;
@@ -31,7 +28,7 @@ export interface RoomPickerProps {
 
 /** Room directory for C4M mode: the org's rooms, each joinable in one click, plus a new-room form. */
 export function RoomPicker({
-  session, org, selected, liveRoomId, initialSlug, disabled, orgs, onOrgChange, joiningId, onSelect, onJoin, onSignOut,
+  session, org, selected, liveRoomId, initialSlug, disabled, joiningId, onSelect, onJoin, onSignOut,
 }: RoomPickerProps) {
   const isGuest = session.provider === 'guest';
   const [rooms, setRooms] = useState<StudioRoom[] | null>(null);
@@ -88,22 +85,7 @@ export function RoomPicker({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="st-rooms-head">
-        <h1 className="st-h1">
-          Rooms in{' '}
-          {orgs.length > 1 ? (
-            <select
-              className="st-inline-select"
-              value={org}
-              onChange={(e) => onOrgChange(e.target.value)}
-              disabled={disabled}
-              aria-label="Organization"
-            >
-              {orgs.map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
-          ) : (
-            <span className="st-accent" aria-label="Organization">{org}</span>
-          )}
-        </h1>
+        <h1 className="st-h1">Rooms</h1>
         <button className="st-text-btn" onClick={() => setCreating((c) => !c)} disabled={disabled} aria-expanded={creating}>
           {creating ? 'Cancel' : '+ New room'}
         </button>
