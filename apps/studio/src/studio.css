@@ -584,3 +584,18 @@ details.st-disclosure[open] > summary::before { transform: rotate(90deg); }
 .st-lobby { box-sizing: border-box; }
 .st-rooms-head { align-items: center; }
 details.st-disclosure.st-advanced > summary { color: var(--st-label-3); font-size: 12px; }
+
+/* Organization step */
+.st-org-icon { background: var(--st-fill); color: var(--st-label); }
+.st-org-choice { width: 100%; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+.st-org-choice:hover { border-color: var(--st-accent); }
+.st-chevron { font-size: 22px; color: var(--st-label-3); padding: 0 4px; }
+.st-org-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 10px;
+  background: var(--st-card);
+  border: 1px solid var(--st-sep);
+  border-radius: 14px;
+}
