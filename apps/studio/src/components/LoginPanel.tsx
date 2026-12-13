@@ -54,7 +54,11 @@ export function LoginPanel({ onSignedIn }: LoginPanelProps) {
               .finally(() => setBusy(null));
           },
         });
-        gsi.renderButton(googleBtnRef.current, { theme: 'outline', size: 'large', text: 'signin_with', width: 280 });
+        // Google's button takes a pixel width (max 400): fill the card.
+        const width = Math.min(400, Math.max(200, Math.floor(googleBtnRef.current.clientWidth)));
+        gsi.renderButton(googleBtnRef.current, {
+          theme: 'outline', size: 'large', text: 'signin_with', shape: 'pill', width, logo_alignment: 'center',
+        });
       })
       .catch((err: Error) => { if (!cancelled) setError(err.message); });
     return () => { cancelled = true; };
@@ -73,32 +77,26 @@ export function LoginPanel({ onSignedIn }: LoginPanelProps) {
   };
 
   return (
-    <div className="st-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div>
-        <div style={{ fontSize: 17, fontWeight: 600 }}>Sign in</div>
-        <div className="st-muted st-small" style={{ marginTop: 2 }}>
-          This relay admits only people with an access token. You get one for each room after you sign in.
-        </div>
+    <div className="st-auth-card">
+      <div ref={googleBtnRef} className="st-google-btn" />
+      {busy === 'google' ? <div className="st-muted st-small" style={{ textAlign: 'center' }}>Signing in with Google…</div> : null}
+      <div className="st-or"><span>or</span></div>
+      <input
+        className="ak-input st-field"
+        placeholder="Display name"
+        value={guestName}
+        onChange={(e) => setGuestName(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') void continueAsGuest(); }}
+        maxLength={64}
+        autoComplete="nickname"
+      />
+      <button className="st-secondary-btn" onClick={() => void continueAsGuest()} disabled={busy !== null}>
+        {busy === 'guest' ? 'Signing in…' : 'Continue as guest'}
+      </button>
+      <div className="st-faint st-small" style={{ textAlign: 'center' }}>
+        Guests can join public rooms.
       </div>
-      <div ref={googleBtnRef} style={{ minHeight: 44 }} />
-      <div className="st-faint st-small" style={{ textAlign: 'center' }}>or</div>
-      <div style={{ display: 'flex', gap: 8 }}>
-        <input
-          className="ak-input"
-          placeholder="Display name"
-          value={guestName}
-          onChange={(e) => setGuestName(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') void continueAsGuest(); }}
-          maxLength={64}
-          style={{ flex: 1 }}
-        />
-        <button className="ak-btn" onClick={() => void continueAsGuest()} disabled={busy !== null}>
-          {busy === 'guest' ? 'Signing in…' : 'Continue as guest'}
-        </button>
-      </div>
-      <div className="st-faint st-small">Guests can join public rooms only.</div>
-      {busy === 'google' ? <div className="st-muted st-small">Signing in with Google…</div> : null}
-      {error ? <div className="st-small" style={{ color: 'var(--st-red)' }}>{error}</div> : null}
+      {error ? <div className="st-small" style={{ color: 'var(--st-red)', textAlign: 'center' }}>{error}</div> : null}
     </div>
   );
 }

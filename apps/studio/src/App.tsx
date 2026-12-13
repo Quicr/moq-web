@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   SettingsDialog,
-  ThemeSwitch,
   Toggle,
   catProfileFor,
   useTransportActions,
@@ -18,6 +17,7 @@ import { PeerDvrPanel } from './components/PeerDvrPanel';
 import { LoginPanel } from './components/LoginPanel';
 import { RoomPicker } from './components/RoomPicker';
 import { CatGrantPanel } from './components/CatGrantPanel';
+import { TopBar } from './components/TopBar';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
 import { decodeCat, type CatView } from './cat-inspect';
 import { PeerAudioPlayer } from './audio-player';
@@ -408,6 +408,18 @@ export function App() {
     void connect(); // connect() disconnects the current room first
   }, [switchPending, catRoom, connect]);
 
+  // Join from a room card: select the room, then connect once that render has it.
+  const [joinRequest, setJoinRequest] = useState<string | null>(null);
+  const joinRoom = useCallback((room: StudioRoom) => {
+    setCatRoom(room);
+    setJoinRequest(room.id);
+  }, []);
+  useEffect(() => {
+    if (!joinRequest || catRoom?.id !== joinRequest) return;
+    setJoinRequest(null);
+    void connect();
+  }, [joinRequest, catRoom, connect]);
+
   const emit = useCallback(async (kind: TimelineEvent['kind'], label: string) => {
     const room = roomRef.current;
     if (!room) return;
@@ -538,20 +550,104 @@ export function App() {
     </div>
   ) : null;
 
-  const lobby = (
-    <div className="st-lobby">
-      <div>
-        <h1 className="st-h1">{catRequired && moatSession ? 'Choose a room' : catRequired ? 'Welcome' : 'Go live'}</h1>
-        <p className="st-lede">
-          {relayKind} relay <b>{relayHost}</b> · {cfg.relay.draft}
-          {catRequired ? ' · access token required' : ''}
-          {' '}<button className="st-text-btn" onClick={() => setSettingsOpen(true)}>Change</button>
-        </p>
+  const relayFooter = (
+    <div className="st-footer">
+      <span className="st-mono">{relayHost}</span> · {relayKind} · {cfg.relay.draft}{' '}
+      <button className="st-text-btn" onClick={() => setSettingsOpen(true)}>Change</button>
+    </div>
+  );
+
+  const tokenSent = error && catRequired && lastCat ? (
+    <details className="st-disclosure">
+      <summary>Token that was sent</summary>
+      <div style={{ marginTop: 10 }}>
+        <CatGrantPanel
+          cat={lastCat.view}
+          raw={lastCat.raw}
+          roomNamespace={lastCat.roomNamespace}
+          joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
+          relayUrl={cfg.relay.relays[0]}
+        />
       </div>
+    </details>
+  ) : null;
 
-      {errorCard}
+  const mediaSwitch = (
+    <label className="st-switch-row">
+      <span>
+        <span style={{ fontWeight: 500 }}>Join with camera and microphone</span>
+        <span className="st-faint st-small" style={{ display: 'block' }}>
+          {publishMedia ? 'Others see and hear you.' : 'You join to watch and listen only.'}
+        </span>
+      </span>
+      <Toggle checked={publishMedia} onChange={setPublishMedia} ariaLabel="Join with camera and microphone" />
+    </label>
+  );
 
-      {!catRequired ? (
+  let lobby: JSX.Element;
+  if (catRequired && !moatSession) {
+    lobby = (
+      <div className="st-lobby st-welcome">
+        <div className="st-hero">
+          <div className="st-hero-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round"><path d="M5 9v6M9.5 6v12M14 9v6M18.5 11v2" /></svg>
+          </div>
+          <h1 className="st-hero-title">Studio</h1>
+          <p className="st-lede" style={{ textAlign: 'center' }}>
+            Live rooms over Media over QUIC. Sign in to see your organization's rooms.
+          </p>
+        </div>
+        {errorCard}
+        <LoginPanel onSignedIn={signIn} />
+        {relayFooter}
+      </div>
+    );
+  } else if (catRequired) {
+    lobby = (
+      <div className="st-lobby">
+        {errorCard}
+        {tokenSent}
+        {orgs === null ? (
+          <div className="st-empty">Loading organizations…</div>
+        ) : orgs.length === 0 ? (
+          <div className="st-card" style={{ textAlign: 'center' }}>
+            <div style={{ fontWeight: 600, fontSize: 17 }}>No organizations yet</div>
+            <div className="st-muted st-small" style={{ marginTop: 6 }}>
+              Organizations are set up by the operator. Once one exists, its rooms show up here.
+            </div>
+          </div>
+        ) : org && orgs.includes(org) ? (
+          <RoomPicker
+            key={org}
+            session={moatSession!}
+            org={org}
+            orgs={orgs}
+            onOrgChange={setOrg}
+            selected={catRoom}
+            liveRoomId={liveRoomId}
+            initialSlug={INITIAL_PARAMS.get('room')}
+            disabled={status === 'connecting'}
+            joiningId={status === 'connecting' ? (catRoom?.id ?? null) : null}
+            onSelect={selectRoom}
+            onJoin={joinRoom}
+            onSignOut={signOut}
+          />
+        ) : null}
+        {orgs && orgs.length > 0 ? mediaSwitch : null}
+        <details className="st-disclosure st-advanced">
+          <summary>Authorization test</summary>
+          <div style={{ marginTop: 10 }}>
+            <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
+          </div>
+        </details>
+        {relayFooter}
+      </div>
+    );
+  } else {
+    lobby = (
+      <div className="st-lobby">
+        <h1 className="st-h1">Go live</h1>
+        {errorCard}
         <div className="st-card" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: 16 }}>
           <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 600 }}>Organizations and access tokens</div>
@@ -564,121 +660,25 @@ export function App() {
             Use moqx with access tokens
           </button>
         </div>
-      ) : null}
-
-      {error && catRequired && lastCat ? (
-        <details className="st-disclosure">
-          <summary>Token that was sent</summary>
-          <div style={{ marginTop: 10 }}>
-            <CatGrantPanel
-              cat={lastCat.view}
-              raw={lastCat.raw}
-              roomNamespace={lastCat.roomNamespace}
-              joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
-              relayUrl={cfg.relay.relays[0]}
-            />
-          </div>
-        </details>
-      ) : null}
-
-      {catRequired && !moatSession ? <LoginPanel onSignedIn={signIn} /> : null}
-
-      {catRequired && moatSession ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div className="st-section-title">Organization</div>
-          <div className="st-list">
-            <label className="st-list-row">
-              <span style={{ flex: 1 }}>Rooms from</span>
-              {orgs === null ? (
-                <span className="st-muted st-small">Loading…</span>
-              ) : orgs.length === 0 ? (
-                <span className="st-muted st-small">None yet</span>
-              ) : (
-                <select
-                  className="ak-input"
-                  value={org}
-                  onChange={(e) => setOrg(e.target.value)}
-                  disabled={roomLocked}
-                  aria-label="Organization"
-                  style={{ width: 'auto', minWidth: 160 }}
-                >
-                  {orgs.map((o) => <option key={o} value={o}>{o}</option>)}
-                </select>
-              )}
-            </label>
-          </div>
-          <div className="st-faint st-small" style={{ marginLeft: 4 }}>
-            {orgs !== null && orgs.length === 0
-              ? 'No organizations yet. The operator creates them; then rooms can be created here.'
-              : 'Organizations are set up by the operator. Rooms work on any relay.'}
-          </div>
-        </div>
-      ) : null}
-
-      {catRequired && moatSession && org && orgs?.includes(org) ? (
-        <RoomPicker
-          key={org}
-          session={moatSession}
-          org={org}
-          selected={catRoom}
-          liveRoomId={liveRoomId}
-          initialSlug={INITIAL_PARAMS.get('room')}
-          disabled={status === 'connecting'}
-          onSelect={selectRoom}
-          onSignOut={signOut}
+        <input
+          className="ak-input st-field"
+          value={freeRoomId}
+          onChange={(e) => setFreeRoomId(e.target.value.trim() || 'default')}
+          disabled={roomLocked}
+          spellCheck={false}
+          autoCorrect="off"
+          autoCapitalize="off"
+          placeholder="Room name"
+          aria-label="Room name"
         />
-      ) : null}
-
-      {!catRequired ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div className="st-section-title">Room</div>
-          <input
-            className="ak-input"
-            value={freeRoomId}
-            onChange={(e) => setFreeRoomId(e.target.value.trim() || 'default')}
-            disabled={roomLocked}
-            spellCheck={false}
-            autoCorrect="off"
-            autoCapitalize="off"
-            placeholder="room"
-            style={{ fontSize: 15, padding: '10px 12px' }}
-          />
-        </div>
-      ) : null}
-
-      {!catRequired || moatSession ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div className="st-section-title">Options</div>
-          <div className="st-list">
-            <div className="st-list-row">
-              <span style={{ flex: 1 }}>Publish camera and microphone</span>
-              <Toggle checked={publishMedia} onChange={setPublishMedia} ariaLabel="Publish camera and microphone" />
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {catRequired && moatSession ? (
-        <details className="st-disclosure">
-          <summary>Advanced: authorization test</summary>
-          <div style={{ marginTop: 10 }}>
-            <AuthzTestPanel value={authzTest} onChange={setAuthzTest} disabled={roomLocked} />
-          </div>
-        </details>
-      ) : null}
-
-      {!catRequired || moatSession ? (
-        <button
-          className="st-primary-btn"
-          onClick={() => void connect()}
-          disabled={!canGoLive || status === 'connecting'}
-          title={canGoLive ? undefined : 'Pick a room first'}
-        >
+        {mediaSwitch}
+        <button className="st-primary-btn" onClick={() => void connect()} disabled={!canGoLive || status === 'connecting'}>
           {status === 'connecting' ? 'Joining…' : joinLabel}
         </button>
-      ) : null}
-    </div>
-  );
+        {relayFooter}
+      </div>
+    );
+  }
 
   const inspectorTabs: Array<{ id: typeof inspectorTab; label: string }> = [
     { id: 'people', label: `People${peerCount ? ` ${peerCount + 1}` : ''}` },
@@ -822,32 +822,17 @@ export function App() {
 
   return (
     <div className="st-app">
-      <header className="st-topbar">
-        <span className="st-brand">Studio</span>
-        <span className="st-topbar-room">
-          <span className={`st-dot ${live ? 'live' : status}`} />
-          {live ? (
-            <>
-              <b>{roomLabel}</b>
-              <span>Live · {SELF_ID}</span>
-            </>
-          ) : status === 'connecting' ? <span>Joining {roomLabel}…</span> : <span>Not connected</span>}
-        </span>
-        <span className="st-spacer" />
-        {live ? (
-          <button className="st-text-btn" onClick={shareRoom} title="Copy a link to this room">
-            {shareCopied ? 'Link copied' : 'Share'}
-          </button>
-        ) : null}
-        {catRequired && moatSession ? (
-          <span className="st-small st-muted" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-            {moatSession.displayName}{moatSession.provider === 'guest' ? ' (guest)' : ''}
-            <button className="st-text-btn" onClick={signOut}>Sign out</button>
-          </span>
-        ) : null}
-        <ThemeSwitch />
-        <button className="st-icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Settings" title="Settings">⚙︎</button>
-      </header>
+      <TopBar
+        status={status}
+        roomName={roomLabel}
+        people={peerCount + 1}
+        selfId={SELF_ID}
+        session={catRequired ? moatSession : null}
+        shareCopied={shareCopied}
+        onShare={shareRoom}
+        onSignOut={signOut}
+        onSettings={() => setSettingsOpen(true)}
+      />
       {live ? stage : lobby}
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
