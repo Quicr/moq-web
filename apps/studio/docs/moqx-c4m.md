@@ -14,7 +14,7 @@ For the Cloudflare credentials, see [cf-tokens.md](cf-tokens.md).
 | # | Credential | Looks like | Issued by | Answers | Pasted into Studio? |
 |---|---|---|---|---|---|
 | 1 | Moat session token | opaque string | moat (`/v2/auth/guest`, `/v2/auth/google`) | "Who is this user?" | No, Studio gets it when you sign in |
-| 2 | CAT, profile `c4m-02` | CBOR/COSE, shown decoded in the inspector's *Access* tab | moat (`/v2/token` with `"relay": "moqx"`), using #1 | "May this user set up a session, publish and subscribe in this room?" | No, Studio requests it on *Join room* |
+| 2 | CAT, profile `c4m-02` | CBOR/COSE, shown decoded in the inspector's *Access* tab | moat (`/v2/token` with `"relay": "moqx"`), using #1 | "May this user set up a session, publish and subscribe in this room?" | No, Studio requests it when you join a room |
 | 3 | moat's ES256 public key | PEM | moat operator | "Did moat sign this CAT?" | No, it goes in the moqx config |
 
 moqx has no relay connection token. The WebTransport URL is used as-is.
@@ -116,7 +116,7 @@ The steps, as Studio runs them:
 4. **Pick an organization, then a room.** Studio lists the selected org's rooms. A room's
    namespace is `orgs/<org>/studio/<slug>` (see [Organizations](#organizations)). Below,
    `<room>` stands for that namespace.
-5. **Join room.** `mintCat(session, room, 'c4m-02')` (`src/moat.ts`) calls
+5. **Join** (on the room's card). `mintCat(session, room, 'c4m-02')` (`src/moat.ts`) calls
    `POST /v2/token {room_id, role: "pubsub", relay: "moqx", profile: "c4m-02"}`. moat enforces the room's
    visibility (guests: public rooms only; *sign-in only* rooms need Google) and signs a CAT.
 6. Studio decodes the CAT (`src/cat-inspect.ts`, no signature check) and shows it in the
@@ -384,7 +384,7 @@ moat's `c4m-02` profile uses. In this setup the two have different jobs:
 | Who gets tokens | End users, after sign-in | Operators, test tools and service accounts |
 | Policy | Rooms, membership, visibility, roles (decided per request) | Whatever the operator types on the command line |
 | Key | ES256 private key on the moat host | An HMAC secret from the relay config, or its own ES256 private key |
-| Used by | Studio (*Join room*) | Headless publishers, the e2e harness (`MOQ_AUTH_TOKEN`), debugging |
+| Used by | Studio (joining a room) | Headless publishers, the e2e harness (`MOQ_AUTH_TOKEN`), debugging |
 
 They can run against the same relay at once. moqx accepts a token if any configured key
 verifies it, so add a separate key for moqx-issuer next to moat's:
@@ -466,7 +466,7 @@ The inspector's **Access** tab shows the token the relay was given:
 - **Scopes**: each namespace with its actions;
 - **Raw token**: the base64url CAT as sent, with *Copy*, ready for `c4m_validate`.
 
-In the lobby, **Advanced: authorization test** picks a deliberately wrong token for the next
+In the lobby, **Authorization test** (a small link under the room list) picks a deliberately wrong token for the next
 join. A failed join shows an error card with a plain-language explanation; *Details* shows the
 raw message, and *Token that was sent* opens the same token view as the Access tab, so you
 can see why the relay refused it. Results against moqx `main` on eng-4:
@@ -521,7 +521,7 @@ it selects the **openmoq moqx (C4M)** provider and the relay in `VITE_STUDIO_REL
 | Setup | Auth provider | What you do in Studio |
 |---|---|---|
 | moqx, auth off | none | Type a room name, click **Go live** |
-| moqx, auth on | **openmoq moqx (C4M)**, *Require C4M* on | Sign in, pick or create a room, click **Join room** |
+| moqx, auth on | **openmoq moqx (C4M)**, *Require C4M* on | Sign in, then click **Join** on a room (or **+ New room**) |
 | moqx, auth on, demo refusal | **openmoq moqx (C4M)**, *Require C4M* off | **Go live**, and the relay refuses SETUP |
 | Cloudflare | **Cloudflare moq-rs** | See [cf-tokens.md](cf-tokens.md) |
 
