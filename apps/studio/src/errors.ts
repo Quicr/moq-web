@@ -34,6 +34,17 @@ function isUnauthorized(code: number, reason: string): boolean {
   return code === 1 || code === 2 || /authoriz|permit/i.test(reason);
 }
 
+/**
+ * True when the relay refused one request because the token's scopes don't
+ * cover it. A failed setup token (moqx `report_setup_failure_in_requests`)
+ * refuses every request and is not a scope refusal.
+ */
+export function isScopeRefusal(err: unknown): err is RequestRejectedError {
+  return err instanceof RequestRejectedError
+    && isUnauthorized(err.errorCode, err.reasonPhrase)
+    && !/^setup token rejected:/.test(err.reasonPhrase);
+}
+
 /** What the token actually allows for the refused kind of request. */
 function grantedSummary(scopes: CatScopeView[] | undefined, publishing: boolean): string {
   if (!scopes) return '';
@@ -46,6 +57,17 @@ function grantedSummary(scopes: CatScopeView[] | undefined, publishing: boolean)
       : ' Your token does not allow watching anywhere.';
   }
   return ` Your token only allows ${publishing ? 'publishing' : 'watching'} under ${ns.map((n) => `“${n}”`).join(', ')}.`;
+}
+
+/** The notice shown when the relay refused our PUBLISH but lets us watch. */
+export function explainWatchOnly(err: RequestRejectedError, ctx: Omit<ErrorContext, 'duringSetup'>): StudioError {
+  const what = err.message.split(' failed')[0] || 'PUBLISH';
+  return {
+    title: 'Watching only',
+    body: `The relay refused ${what} on “${ctx.selfNamespace}”.${grantedSummary(ctx.scopes, true)}`
+      + ' You joined as a viewer: you see and hear the room, but others can\'t see or hear you.',
+    raw: err.message,
+  };
 }
 
 export function explainError(err: unknown, ctx: ErrorContext): StudioError {
