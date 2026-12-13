@@ -14,7 +14,7 @@ import { StreamRoster, type RosterEntry } from './components/StreamRoster';
 import { MediaGrid, type MediaTile } from './components/MediaGrid';
 import { EventComposer } from './components/EventComposer';
 import { PeerDvrPanel } from './components/PeerDvrPanel';
-import { LoginPanel } from './components/LoginPanel';
+import { LoginPanel, forgetGoogleAccount } from './components/LoginPanel';
 import { RoomPicker } from './components/RoomPicker';
 import { CatGrantPanel } from './components/CatGrantPanel';
 import { TopBar } from './components/TopBar';
@@ -251,10 +251,13 @@ export function App() {
 
   const signOut = useCallback(() => {
     void disconnect();
+    if (moatSession?.provider !== 'guest') forgetGoogleAccount();
     saveSession(null);
     setMoatSession(null);
     setCatRoom(null);
-  }, [disconnect]);
+    setLastCat(null);
+    setError(null);
+  }, [disconnect, moatSession]);
 
   const connect = useCallback(async () => {
     // Called from the Join click: start audio output while the gesture counts.

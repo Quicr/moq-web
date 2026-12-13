@@ -4,6 +4,7 @@ import { GOOGLE_CLIENT_ID, googleLogin, guestLogin, type MoatSession } from '../
 interface GoogleIdApi {
   initialize(opts: { client_id: string; callback: (r: { credential: string }) => void }): void;
   renderButton(el: HTMLElement, opts: Record<string, unknown>): void;
+  disableAutoSelect(): void;
 }
 declare global {
   interface Window { google?: { accounts: { id: GoogleIdApi } } }
@@ -99,4 +100,12 @@ export function LoginPanel({ onSignedIn }: LoginPanelProps) {
       {error ? <div className="st-small" style={{ color: 'var(--st-red)', textAlign: 'center' }}>{error}</div> : null}
     </div>
   );
+}
+
+/**
+ * After signing out, stop Google from silently picking the last account, so
+ * the next Google sign-in can choose a different one.
+ */
+export function forgetGoogleAccount(): void {
+  try { window.google?.accounts?.id?.disableAutoSelect(); } catch { /* not loaded */ }
 }

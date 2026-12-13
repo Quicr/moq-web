@@ -599,3 +599,9 @@ details.st-disclosure.st-advanced > summary { color: var(--st-label-3); font-siz
   border: 1px solid var(--st-sep);
   border-radius: 14px;
 }
+
+/* The account menu hangs below the bar: the bar must not clip it. Phones fit
+   by letting the live pill shrink instead. */
+.st-topbar { overflow: visible; z-index: 30; }
+.st-live-pill { flex: 0 1 auto; overflow: hidden; }
+.st-menu { z-index: 40; }
