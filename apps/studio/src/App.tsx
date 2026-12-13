@@ -66,9 +66,6 @@ const MIC_ICON = (
 const MIC_OFF_ICON = (
   <svg {...ICON}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M4 4l16 16" /></svg>
 );
-const PANEL_ICON = (
-  <svg {...ICON}><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /></svg>
-);
 const CAMERA_ICON = (
   <svg {...ICON}><rect x="3" y="6" width="13" height="12" rx="2.5" /><path d="M16 10.5l5-3v9l-5-3" /></svg>
 );
@@ -796,22 +793,25 @@ export function App() {
           >
             {videoOff ? CAMERA_OFF_ICON : CAMERA_ICON}
           </button>
-          <button
-            className={`st-control${panelOpen ? ' on' : ''}`}
-            onClick={togglePanel}
-            title={panelOpen ? 'Hide details' : 'Show people, activity, access and media'}
-            aria-label={panelOpen ? 'Hide details' : 'Show details'}
-            aria-expanded={panelOpen}
-            aria-controls="st-inspector"
-          >
-            {PANEL_ICON}
-          </button>
           <button className="st-control leave" onClick={() => void disconnect()}>
             {catRequired ? 'Leave room' : 'Stop'}
           </button>
         </div>
       </div>
 
+      <button
+        className="st-panel-handle"
+        onClick={togglePanel}
+        title={panelOpen ? 'Hide details' : 'Show people, activity, access and media'}
+        aria-label={panelOpen ? 'Hide details' : 'Show details'}
+        aria-expanded={panelOpen}
+        aria-controls="st-inspector"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d={panelOpen ? 'M9 6l6 6-6 6' : 'M15 6l-6 6 6 6'} />
+        </svg>
+        <span className="st-panel-handle-label">{panelOpen ? 'Hide details' : 'Details'}</span>
+      </button>
       {panelOpen ? (
         <aside className="st-inspector" id="st-inspector">
           <div className="st-inspector-head">
@@ -828,9 +828,6 @@ export function App() {
                 </button>
               ))}
             </div>
-            <button className="st-icon-btn" onClick={togglePanel} aria-label="Hide details" title="Hide details">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-            </button>
           </div>
           <div className="st-inspector-body">
             {inspectorTab === 'people' ? <StreamRoster entries={Object.values(roster)} selfId={SELF_ID} /> : null}
