@@ -334,6 +334,7 @@ details.st-disclosure[open] > summary::before { transform: rotate(90deg); }
 
 .st-error { border: 1px solid var(--st-sep); border-left: 3px solid var(--st-red); border-radius: var(--st-radius); background: var(--st-card); padding: 14px 16px; }
 .st-error-title { font-weight: 600; font-size: 15px; }
+.st-notice { border-left-color: var(--st-accent); }
 .st-error-body { color: var(--st-label-2); font-size: 13px; line-height: 1.5; margin-top: 4px; }
 
 @media (max-width: 900px) {

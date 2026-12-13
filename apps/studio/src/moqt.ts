@@ -20,7 +20,8 @@ import {
   type MediaTimelinePoint,
   type FullCatalog,
 } from '@moq-web/msf';
-import type { IncomingPublishEvent } from '@moq-web/session';
+import type { IncomingPublishEvent, RequestRejectedError } from '@moq-web/session';
+import { isScopeRefusal } from './errors';
 
 const EVENT_TRACK = 'timeline';
 const MEDIA_TIMELINE_TRACK = 'mediatimeline';
@@ -98,6 +99,11 @@ export interface PeerDvrHandle {
 export interface StudioBroadcast {
   namespace: string[];
   connected: ConnectedSession;
+  /**
+   * Set when the relay refused our first PUBLISH on scope (a subscribe-only
+   * token) while letting us watch: we joined without publishing anything.
+   */
+  watchOnly?: RequestRejectedError;
   emitEvent: (evt: TimelineEvent) => Promise<void>;
   getLocalStream: () => MediaStream | undefined;
   setLocalMuted: (muted: boolean) => void;
@@ -364,27 +370,53 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
     opts.onPeerLeft(peerId);
   });
 
+  // Draft-18 sends SUBSCRIBE_NAMESPACE without waiting for the relay's answer.
+  // That answer says whether the token lets us watch the room, which decides
+  // what a refused PUBLISH below means, so we only wait for it then. Peers'
+  // SUBSCRIBE_TRACKS follow their announcements, so the first answer is ours.
+  const roomAnswer = new Promise<boolean>((resolve) => {
+    const offs = [
+      session.on('request-ok', (evt) => { if (evt.requestKind === 'subscribe-namespace') settle(true); }),
+      session.on('namespace-error', (evt) => { if (evt.kind === 'subscribe-namespace') settle(false); }),
+    ];
+    const timer = setTimeout(() => settle(false), 5000);
+    function settle(ok: boolean) {
+      clearTimeout(timer);
+      for (const off of offs) off();
+      resolve(ok);
+    }
+  });
   // MediaSession-aware subscribe so incoming PUBLISHes auto-attach a decode
   // pipeline (see MediaSession.handleIncomingPublish).
-  await mediaSession.subscribeNamespace(roomPrefix, MEDIA_CONFIG).catch((err) => { void err; });
+  const roomSent = await mediaSession.subscribeNamespace(roomPrefix, MEDIA_CONFIG)
+    .then(() => true, () => false);
 
   // Publish all our tracks BEFORE announcing our namespace. Otherwise a peer
   // that sees our announce can race ahead and subscribe to a track we haven't
   // registered yet, and the relay rejects our subsequent PUBLISH with
   // DUPLICATE_SUBSCRIPTION (draft-18 error code 0x19).
+  // A token that may watch but not publish (role "subscriber") gets this
+  // first PUBLISH refused. Stay in the room to watch rather than fail the join,
+  // and publish nothing else: no media, catalog or namespace announce.
+  let watchOnly: RequestRejectedError | undefined;
   const trackAlias = await session.publish(selfNamespace, EVENT_TRACK, {
     deliveryMode: 'stream',
     deliveryTimeout: 0,
     skipForwardWait: true,
     priority: opts.transport.publisher.publisherPriority,
+  }).catch(async (err: unknown) => {
+    if (!isScopeRefusal(err) || !(roomSent && await roomAnswer)) throw err;
+    watchOnly = err;
+    return undefined;
   });
+  const publishing = trackAlias !== undefined;
 
   let localStream: MediaStream | undefined;
   let videoTrackAlias: bigint | undefined;
   let mediaTimelineAlias: bigint | undefined;
   const publishStartMs = performance.now();
   let mediaTimelineSeq = 0;
-  if (opts.publishMedia) {
+  if (publishing && opts.publishMedia) {
     try {
       localStream = await navigator.mediaDevices.getUserMedia({
         video: { width: 1280, height: 720 },
@@ -437,55 +469,61 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
     }
   }
 
-  try {
-    await msfSession.startCatalogPublishing();
-    const builder = createCatalog().generatedAt();
-    if (opts.publishMedia && localStream) {
-      builder.addVideoTrack({
-        name: VIDEO_TRACK,
-        codec: 'avc1.42E01E',
-        width: 1280,
-        height: 720,
-        framerate: 30,
-        bitrate: MEDIA_CONFIG.videoBitrate,
-        isLive: true,
-      });
-      builder.addAudioTrack({
-        name: AUDIO_TRACK,
-        codec: 'opus',
-        samplerate: 48000,
-        channelConfig: 'stereo',
-        bitrate: MEDIA_CONFIG.audioBitrate,
-        isLive: true,
-      });
-    }
-    const catalog = builder.build() as FullCatalog;
-    (catalog as unknown as { tracks: unknown[] }).tracks.push({
-      name: EVENT_TRACK,
-      packaging: 'eventtimeline',
-      isLive: true,
-      eventType: 'studio-timeline',
-    });
-    if (opts.publishMedia && localStream) {
+  if (publishing) {
+    try {
+      await msfSession.startCatalogPublishing();
+      const builder = createCatalog().generatedAt();
+      if (opts.publishMedia && localStream) {
+        builder.addVideoTrack({
+          name: VIDEO_TRACK,
+          codec: 'avc1.42E01E',
+          width: 1280,
+          height: 720,
+          framerate: 30,
+          bitrate: MEDIA_CONFIG.videoBitrate,
+          isLive: true,
+        });
+        builder.addAudioTrack({
+          name: AUDIO_TRACK,
+          codec: 'opus',
+          samplerate: 48000,
+          channelConfig: 'stereo',
+          bitrate: MEDIA_CONFIG.audioBitrate,
+          isLive: true,
+        });
+      }
+      const catalog = builder.build() as FullCatalog;
       (catalog as unknown as { tracks: unknown[] }).tracks.push({
-        name: MEDIA_TIMELINE_TRACK,
-        packaging: 'mediatimeline',
+        name: EVENT_TRACK,
+        packaging: 'eventtimeline',
         isLive: true,
-        depends: [VIDEO_TRACK],
+        eventType: 'studio-timeline',
       });
+      if (opts.publishMedia && localStream) {
+        (catalog as unknown as { tracks: unknown[] }).tracks.push({
+          name: MEDIA_TIMELINE_TRACK,
+          packaging: 'mediatimeline',
+          isLive: true,
+          depends: [VIDEO_TRACK],
+        });
+      }
+      await msfSession.publishCatalog(catalog);
+    } catch (err) {
+      void err;
     }
-    await msfSession.publishCatalog(catalog);
-  } catch (err) {
-    void err;
+    await session.announceNamespace(selfNamespace, { deliveryMode: 'stream' });
   }
-
-  await session.announceNamespace(selfNamespace, { deliveryMode: 'stream' });
 
   let seq = 0;
   return {
     namespace: selfNamespace,
     connected,
+    watchOnly,
     emitEvent: async (evt) => {
+      if (trackAlias === undefined) {
+        opts.onEvent(opts.selfId, evt);
+        return;
+      }
       const groupId = seq;
       const objectId = 0;
       seq += 1;
@@ -498,6 +536,7 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
     },
     getLocalStream: () => localStream,
     setLocalMuted: (muted) => {
+      if (!publishing) return;
       localStream?.getAudioTracks().forEach((t) => { t.enabled = !muted; });
       // Signal the state change to peers with a catalog delta flipping the
       // audio track's `isLive` flag (MSF §7 update). Peers ignore the flag
@@ -510,6 +549,7 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
       );
     },
     setLocalVideoOff: (off) => {
+      if (!publishing) return;
       localStream?.getVideoTracks().forEach((t) => { t.enabled = !off; });
       const delta = createDelta()
         .update(VIDEO_TRACK, { isLive: !off })

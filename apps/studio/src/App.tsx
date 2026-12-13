@@ -22,7 +22,7 @@ import { OrgPicker } from './components/OrgPicker';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
 import { decodeCat, type CatView } from './cat-inspect';
 import { PeerAudioPlayer } from './audio-player';
-import { explainError, type ErrorContext, type StudioError } from './errors';
+import { explainError, explainWatchOnly, type ErrorContext, type StudioError } from './errors';
 import './studio.css';
 import { openStudioBroadcast, type PeerDvrHandle, type StudioBroadcast, type TimelineEvent } from './moqt';
 import { listOrgs, listStudioRooms, loadSession, MoatAuthError, mintCat, saveSession, type MoatSession, type StudioRoom } from './moat';
@@ -183,6 +183,8 @@ export function App() {
   const roomNamespaceStr = roomNamespace.join('/');
   const [status, setStatus] = useState<StatusState>('idle');
   const [error, setError] = useState<StudioError | null>(null);
+  // Joined, but the relay refused our PUBLISH: watching only.
+  const [watchNotice, setWatchNotice] = useState<StudioError | null>(null);
   const statusRef = useRef<StatusState>('idle');
   statusRef.current = status;
   // What the current join attempt sent, so a failure can be explained.
@@ -227,6 +229,7 @@ export function App() {
     audioRef.current?.stop();
     setLiveRoomId(null);
     setStatus('idle');
+    setWatchNotice(null);
     setEntries([]);
     setRoster({});
     setLocalStream(undefined);
@@ -388,12 +391,19 @@ export function App() {
       });
       roomRef.current = broadcast;
       setLocalStream(broadcast.getLocalStream());
+      if (broadcast.watchOnly) {
+        const notice = explainWatchOnly(broadcast.watchOnly, errorCtxRef.current);
+        if (authzTestRef.current !== 'normal') {
+          notice.body = `Authorization test “${AUTHZ_TEST_LABEL[authzTestRef.current]}”: this is expected. ${notice.body}`;
+        }
+        setWatchNotice(notice);
+      }
       // Merge — don't replace. Peers whose NAMESPACE arrived during the
       // openStudioBroadcast await already sit in `roster` via onPeerJoined;
       // an object-literal setRoster here would wipe them and drop their tiles.
       setRoster((cur) => ({
         ...cur,
-        [SELF_ID]: { peerId: SELF_ID, role: 'host', delivery: 'stream', priority: cfg.publisher.publisherPriority },
+        [SELF_ID]: { peerId: SELF_ID, role: broadcast.watchOnly ? 'viewer' : 'host', delivery: 'stream', priority: cfg.publisher.publisherPriority },
       }));
       setLiveRoomId(catRequired ? (catRoom?.id ?? null) : null);
       setStatus('ready');
@@ -484,7 +494,7 @@ export function App() {
   };
 
   const tiles: MediaTile[] = [
-    ...(publishMedia ? [{ peerId: SELF_ID, isSelf: true }] : []),
+    ...(publishMedia && !watchNotice ? [{ peerId: SELF_ID, isSelf: true }] : []),
     ...Object.keys(roster)
       .filter((id) => id !== SELF_ID && peerHasVideo(id))
       .map((id) => ({ peerId: id, isSelf: false })),
@@ -559,6 +569,17 @@ export function App() {
           <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>{error.raw}</div>
         </details>
       ) : null}
+    </div>
+  ) : null;
+
+  const watchCard = watchNotice ? (
+    <div className="st-error st-notice" role="status">
+      <div className="st-error-title">{watchNotice.title}</div>
+      <div className="st-error-body">{watchNotice.body}</div>
+      <details className="st-disclosure" style={{ marginTop: 8 }}>
+        <summary>Details</summary>
+        <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>{watchNotice.raw}</div>
+      </details>
     </div>
   ) : null;
 
@@ -715,6 +736,7 @@ export function App() {
     <div className="st-stage-layout">
       <div className="st-stage">
         {error ? <div style={{ padding: '12px 12px 0' }}>{errorCard}</div> : null}
+        {watchCard ? <div style={{ padding: '12px 12px 0' }}>{watchCard}</div> : null}
         {isDraft16 ? (
           <div className="st-stage-note" style={{ paddingTop: 12 }}>
             Draft-16 has no namespace subscribe, so peers only find each other through announcements.
@@ -851,6 +873,7 @@ export function App() {
         roomName={roomLabel}
         people={peerCount + 1}
         selfId={SELF_ID}
+        watchOnly={!!watchNotice}
         session={catRequired ? moatSession : null}
         shareCopied={shareCopied}
         onShare={shareRoom}

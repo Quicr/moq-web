@@ -475,7 +475,7 @@ can see why the relay refused it. Results against moqx `main` on eng-4:
 |---|---|---|
 | Token for this room | moat CAT for the selected room | (joins; peers see and hear each other) |
 | Token for another room | moat CAT for a different room | **Not allowed to publish in “room”**: the relay refused PUBLISH on `orgs/<org>/studio/<room>/<you>`; the token only allows publishing under the other room. Needs two rooms in the org. Raw: `PUBLISH failed: authorization token does not permit action (code 1)` |
-| Subscribe-only token | moat CAT with `role: subscriber` | **Not allowed to publish in “room”**: the token does not allow publishing anywhere |
+| Subscribe-only token | moat CAT with `role: subscriber` | Joins as a viewer, with a **Watching only** notice instead of an error card: SETUP and SUBSCRIBE_NAMESPACE pass, the relay refuses Studio's first PUBLISH, and Studio publishes nothing else. You see and hear the room; nobody sees you |
 | No token | no `AUTHORIZATION_TOKEN` in SETUP | **Access token required**. moqx closes the connection without a reason; the browser only sees `Connection lost`, so Studio explains it from what it sent. moqx logs `Authorization failed … reason=missing authorization token` |
 
 Why a refused SETUP shows up as "Connection lost": moqx does close the session with

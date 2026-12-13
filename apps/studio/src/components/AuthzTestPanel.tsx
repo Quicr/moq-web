@@ -18,7 +18,7 @@ const OPTIONS: Array<{ id: AuthzTest; label: string; expect: string }> = [
   {
     id: 'subscribe-only',
     label: 'Subscribe-only token',
-    expect: 'moat mints role "subscriber": no PUBLISH_NAMESPACE / PUBLISH scope, so the relay refuses Studio\'s first PUBLISH.',
+    expect: 'moat mints role "subscriber": SUBSCRIBE scopes only. The relay lets you watch and refuses Studio\'s first PUBLISH, so you join as a viewer.',
   },
   {
     id: 'no-token',

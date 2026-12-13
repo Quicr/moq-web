@@ -2,7 +2,7 @@ import { GlassPanel } from '@moq-web/app-kit/shell';
 
 export interface RosterEntry {
   peerId: string;
-  role: 'host' | 'guest';
+  role: 'host' | 'guest' | 'viewer';
   priority: number;
   delivery: 'stream' | 'datagram';
 }
