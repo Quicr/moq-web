@@ -38,6 +38,7 @@ const ORG_KEY = 'moq-web:studio:org';
 const STUDIO_RELAY_URL: string =
   import.meta.env.VITE_STUDIO_RELAY_URL || 'https://eng-4.us-west-2.m10x.org:33446/';
 const DEFAULTS_KEY = 'moq-web:studio:defaults-v1';
+const PANEL_KEY = 'moq-web:studio:panel-open';
 // Decided once per page load: a first visit without a shared link gets Studio's defaults.
 let pendingStudioDefaults = (() => {
   if (INITIAL_CONFIG) return false;
@@ -53,6 +54,10 @@ function initialOrg(): string {
   if (fromLink) return fromLink;
   try { return localStorage.getItem(ORG_KEY) || ''; } catch { return ''; }
 }
+/** The room's side panel starts closed, so video gets the full width, unless it was left open. */
+function initialPanelOpen(): boolean {
+  try { return localStorage.getItem(PANEL_KEY) === '1'; } catch { return false; }
+}
 const SELF_ID = `host-${Math.random().toString(36).slice(2, 8)}`;
 const ICON = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
 const MIC_ICON = (
@@ -60,6 +65,9 @@ const MIC_ICON = (
 );
 const MIC_OFF_ICON = (
   <svg {...ICON}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M4 4l16 16" /></svg>
+);
+const PANEL_ICON = (
+  <svg {...ICON}><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /></svg>
 );
 const CAMERA_ICON = (
   <svg {...ICON}><rect x="3" y="6" width="13" height="12" rx="2.5" /><path d="M16 10.5l5-3v9l-5-3" /></svg>
@@ -204,6 +212,13 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => { if (error) globalThis.scrollTo?.({ top: 0, behavior: 'smooth' }); }, [error]);
   const [inspectorTab, setInspectorTab] = useState<'people' | 'activity' | 'access' | 'media'>('people');
+  const [panelOpen, setPanelOpen] = useState(initialPanelOpen);
+  const togglePanel = useCallback(() => {
+    setPanelOpen((open) => {
+      try { localStorage.setItem(PANEL_KEY, open ? '0' : '1'); } catch { /* storage unavailable */ }
+      return !open;
+    });
+  }, []);
   const [shareCopied, setShareCopied] = useState(false);
   const audioRef = useRef<PeerAudioPlayer | null>(null);
   audioRef.current ??= new PeerAudioPlayer();
@@ -733,7 +748,7 @@ export function App() {
   ];
 
   const stage = (
-    <div className="st-stage-layout">
+    <div className={`st-stage-layout${panelOpen ? '' : ' panel-closed'}`}>
       <div className="st-stage">
         {error ? <div style={{ padding: '12px 12px 0' }}>{errorCard}</div> : null}
         {watchCard ? <div style={{ padding: '12px 12px 0' }}>{watchCard}</div> : null}
@@ -781,88 +796,103 @@ export function App() {
           >
             {videoOff ? CAMERA_OFF_ICON : CAMERA_ICON}
           </button>
+          <button
+            className={`st-control${panelOpen ? ' on' : ''}`}
+            onClick={togglePanel}
+            title={panelOpen ? 'Hide details' : 'Show people, activity, access and media'}
+            aria-label={panelOpen ? 'Hide details' : 'Show details'}
+            aria-expanded={panelOpen}
+            aria-controls="st-inspector"
+          >
+            {PANEL_ICON}
+          </button>
           <button className="st-control leave" onClick={() => void disconnect()}>
             {catRequired ? 'Leave room' : 'Stop'}
           </button>
         </div>
       </div>
 
-      <aside className="st-inspector">
-        <div className="st-inspector-head">
-          <div className="st-segmented" role="tablist">
-            {inspectorTabs.map((t) => (
-              <button
-                key={t.id}
-                role="tab"
-                aria-selected={inspectorTab === t.id}
-                className={inspectorTab === t.id ? 'active' : ''}
-                onClick={() => setInspectorTab(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
+      {panelOpen ? (
+        <aside className="st-inspector" id="st-inspector">
+          <div className="st-inspector-head">
+            <div className="st-segmented" role="tablist">
+              {inspectorTabs.map((t) => (
+                <button
+                  key={t.id}
+                  role="tab"
+                  aria-selected={inspectorTab === t.id}
+                  className={inspectorTab === t.id ? 'active' : ''}
+                  onClick={() => setInspectorTab(t.id)}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <button className="st-icon-btn" onClick={togglePanel} aria-label="Hide details" title="Hide details">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+            </button>
           </div>
-        </div>
-        <div className="st-inspector-body">
-          {inspectorTab === 'people' ? <StreamRoster entries={Object.values(roster)} selfId={SELF_ID} /> : null}
-          {inspectorTab === 'activity' ? (
-            <>
-              <EventComposer onEmit={(kind, label) => void emit(kind, label)} disabled={!live} />
-              <Timeline entries={entries} durationMs={60_000} selfId={SELF_ID} />
-            </>
-          ) : null}
-          {inspectorTab === 'access' ? (
-            lastCat ? (
-              <CatGrantPanel
-                cat={lastCat.view}
-                raw={lastCat.raw}
-                roomNamespace={lastCat.roomNamespace}
-                joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
-                relayUrl={cfg.relay.relays[0]}
-              />
-            ) : (
-              <div className="st-muted st-small">No access token was sent on this join.</div>
-            )
-          ) : null}
-          {inspectorTab === 'media' ? (
-            <>
-              <section>
-                <div className="st-section-title">Tracks</div>
-                {totalPeerTracks === 0 ? (
-                  <div className="st-muted st-small" style={{ marginLeft: 4 }}>No peer catalogs yet.</div>
-                ) : (
-                  <div className="st-list">
-                    {Object.entries(peerCatalogs).map(([peerId, catalog]) => (
-                      <div key={peerId} className="st-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
-                        <span style={{ fontWeight: 500 }}>{peerId}</span>
-                        <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                          {catalog.tracks.map((t, i) => (
-                            <span key={i} className="st-tag">{t.name} · {t.packaging}</span>
-                          ))}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-              {catalogLog.length > 0 ? (
+          <div className="st-inspector-body">
+            {inspectorTab === 'people' ? <StreamRoster entries={Object.values(roster)} selfId={SELF_ID} /> : null}
+            {inspectorTab === 'activity' ? (
+              <>
+                <EventComposer onEmit={(kind, label) => void emit(kind, label)} disabled={!live} />
+                <Timeline entries={entries} durationMs={60_000} selfId={SELF_ID} />
+              </>
+            ) : null}
+            {inspectorTab === 'access' ? (
+              lastCat ? (
+                <CatGrantPanel
+                  cat={lastCat.view}
+                  raw={lastCat.raw}
+                  roomNamespace={lastCat.roomNamespace}
+                  joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
+                  relayUrl={cfg.relay.relays[0]}
+                />
+              ) : (
+                <div className="st-muted st-small">No access token was sent on this join.</div>
+              )
+            ) : null}
+            {inspectorTab === 'media' ? (
+              <>
                 <section>
-                  <div className="st-section-title">Catalog changes</div>
-                  <div className="st-list" style={{ maxHeight: 260, overflowY: 'auto' }}>
-                    {catalogLog.map((e, i) => (
-                      <div key={i} className="st-list-row st-small" style={{ gap: 8 }}>
-                        <span className="st-faint st-mono">{new Date(e.t).toLocaleTimeString([], { hour12: false })}</span>
-                        <span style={{ fontWeight: 500 }}>{e.peerId}</span>
-                        <span className="st-muted" style={{ flex: 1 }}>{e.msg}</span>
-                      </div>
-                    ))}
-                  </div>
+                  <div className="st-section-title">Tracks</div>
+                  {totalPeerTracks === 0 ? (
+                    <div className="st-muted st-small" style={{ marginLeft: 4 }}>No peer catalogs yet.</div>
+                  ) : (
+                    <div className="st-list">
+                      {Object.entries(peerCatalogs).map(([peerId, catalog]) => (
+                        <div key={peerId} className="st-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                          <span style={{ fontWeight: 500 }}>{peerId}</span>
+                          <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                            {catalog.tracks.map((t, i) => (
+                              <span key={i} className="st-tag">{t.name} · {t.packaging}</span>
+                            ))}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </section>
-              ) : null}
-            </>
-          ) : null}
-        </div>
-      </aside>
+                {catalogLog.length > 0 ? (
+                  <section>
+                    <div className="st-section-title">Catalog changes</div>
+                    <div className="st-list" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                      {catalogLog.map((e, i) => (
+                        <div key={i} className="st-list-row st-small" style={{ gap: 8 }}>
+                          <span className="st-faint st-mono">{new Date(e.t).toLocaleTimeString([], { hour12: false })}</span>
+                          <span style={{ fontWeight: 500 }}>{e.peerId}</span>
+                          <span className="st-muted" style={{ flex: 1 }}>{e.msg}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </aside>
+      ) : null}
     </div>
   );
 

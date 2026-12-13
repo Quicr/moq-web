@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Cisco Systems
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type CSSProperties } from 'react';
 
 export interface MediaTile {
   peerId: string;
@@ -66,8 +66,11 @@ export function MediaGrid({
   }
 
   const cols = tiles.length === 1 ? 1 : tiles.length <= 4 ? 2 : 3;
+  const rows = Math.ceil(tiles.length / cols);
+  // --st-cols / --st-rows let the stage cap the grid's width so its 16:9 rows fit the window.
+  const gridStyle = { gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, '--st-cols': cols, '--st-rows': rows } as CSSProperties;
   return (
-    <div className="st-tiles" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+    <div className="st-tiles" style={gridStyle}>
       {tiles.map((t) => {
         const hasPicture = t.isSelf ? !videoOff && !!localStream : peerVideoFrames.has(t.peerId);
         return (
