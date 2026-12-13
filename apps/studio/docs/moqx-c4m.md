@@ -512,6 +512,12 @@ Google to join them.
 
 ## Which settings do I need?
 
+Studio starts in the moqx C4M flow: on its first visit in a browser, without a shared link,
+it selects the **openmoq moqx (C4M)** provider and the relay in `VITE_STUDIO_RELAY_URL`
+(default: the eng-4 test relay), then leaves later Settings changes alone. In the plain mode
+(no provider), the lobby offers **Use moqx with access tokens** to switch back.
+
+
 | Setup | Auth provider | What you do in Studio |
 |---|---|---|
 | moqx, auth off | none | Type a room name, click **Go live** |

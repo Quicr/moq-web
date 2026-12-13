@@ -30,6 +30,22 @@ const INITIAL_PARAMS = new URLSearchParams(globalThis.location?.search ?? '');
 const INITIAL_ROOM_ID = INITIAL_PARAMS.get('room') ?? 'default';
 const INITIAL_CONFIG = INITIAL_PARAMS.get('config');
 const ORG_KEY = 'moq-web:studio:org';
+// Studio's own defaults: the moqx relay with C4M access tokens, so a plain
+// visit lands on sign-in, organization and rooms. app-kit's saved transport
+// settings are shared by every moq-web app on this origin, so Studio applies
+// these once per browser (DEFAULTS_KEY) and then leaves the user's choices alone.
+const STUDIO_RELAY_URL: string =
+  import.meta.env.VITE_STUDIO_RELAY_URL || 'https://eng-4.us-west-2.m10x.org:33446/';
+const DEFAULTS_KEY = 'moq-web:studio:defaults-v1';
+// Decided once per page load: a first visit without a shared link gets Studio's defaults.
+let pendingStudioDefaults = (() => {
+  if (INITIAL_CONFIG) return false;
+  try {
+    if (localStorage.getItem(DEFAULTS_KEY)) return false;
+    localStorage.setItem(DEFAULTS_KEY, '1');
+    return true;
+  } catch { return false; }
+})();
 /** Org from the link, else the last one used; '' until moat's org list picks one. */
 function initialOrg(): string {
   const fromLink = INITIAL_PARAMS.get('org');
@@ -87,6 +103,20 @@ export function App() {
   useEffect(() => {
     if (cfg.profile === 'interactive') applyProfile('live-streaming');
   }, [cfg.profile, applyProfile]);
+
+  const switchToMoqxC4m = useCallback(() => {
+    setRelay({ relays: [STUDIO_RELAY_URL], draft: 'draft-18' });
+    setAuthProvider('moqx-c4m');
+    setAuthProviderState({ catEnabled: true });
+  }, [setRelay, setAuthProvider, setAuthProviderState]);
+
+  // First visit without a shared link: start in the moqx C4M flow. Waits for the
+  // profile switch above, since applyProfile resets the auth provider.
+  useEffect(() => {
+    if (!pendingStudioDefaults || cfg.profile === 'interactive') return;
+    pendingStudioDefaults = false;
+    switchToMoqxC4m();
+  }, [cfg.profile, switchToMoqxC4m]);
 
   // Apply config from URL params (e.g. from shared link)
   useEffect(() => {
@@ -520,6 +550,21 @@ export function App() {
       </div>
 
       {errorCard}
+
+      {!catRequired ? (
+        <div className="st-card" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: 16 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 600 }}>Organizations and access tokens</div>
+            <div className="st-muted st-small" style={{ marginTop: 2 }}>
+              This relay is used without access tokens, so there are no organizations or rooms to pick.
+              Use the moqx relay with C4M access tokens to sign in and join an organization's rooms.
+            </div>
+          </div>
+          <button className="ak-btn ak-btn-primary" onClick={switchToMoqxC4m} disabled={roomLocked}>
+            Use moqx with access tokens
+          </button>
+        </div>
+      ) : null}
 
       {error && catRequired && lastCat ? (
         <details className="st-disclosure">
