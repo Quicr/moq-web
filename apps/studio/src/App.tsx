@@ -20,7 +20,7 @@ import { CatGrantPanel } from './components/CatGrantPanel';
 import { TopBar } from './components/TopBar';
 import { OrgPicker } from './components/OrgPicker';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
-import { PublishUpgrade, pubTokenNotice, type PubTokenState } from './components/PublishUpgrade';
+import { PublishUpgrade, PubOutcomeLog, pubTokenNotice, type PubOutcome, type PubTokenState } from './components/PublishUpgrade';
 import { decodeCat, type CatView } from './cat-inspect';
 import { base64urlDecode } from '@moq-web/cat';
 import { PeerAudioPlayer } from './audio-player';
@@ -196,6 +196,12 @@ export function App() {
   const [pubToken, setPubToken] = useState<PubTokenState>({ phase: 'idle' });
   const [pubLifetime, setPubLifetime] = useState(30);
   const [pubCat, setPubCat] = useState<{ view: CatView; raw: string } | null>(null);
+  // What the relay decided about our publishing, oldest first: refused at join, allowed with a
+  // pub_token, ended at its expiry, and again for each later request.
+  const [pubLog, setPubLog] = useState<PubOutcome[]>([]);
+  const logPub = useCallback((outcome: PubOutcome['outcome'], text: string) => {
+    setPubLog((cur) => [...cur, { at: Date.now(), outcome, text }]);
+  }, []);
   const statusRef = useRef<StatusState>('idle');
   statusRef.current = status;
   // What the current join attempt sent, so a failure can be explained.
@@ -250,6 +256,7 @@ export function App() {
     setWatchNotice(null);
     setPubToken({ phase: 'idle' });
     setPubCat(null);
+    setPubLog([]);
     setEntries([]);
     setRoster({});
     setLocalStream(undefined);
@@ -413,6 +420,9 @@ export function App() {
           setLocalStream(undefined);
           setRoster((cur) => (cur[SELF_ID] ? { ...cur, [SELF_ID]: { ...cur[SELF_ID], role: 'viewer' } } : cur));
           setPubToken({ phase: 'ended', expired, reason });
+          logPub(expired ? 'expired' : 'ended', expired
+            ? `moqx reset PUBLISH_NAMESPACE with EXPIRED_AUTH_TOKEN and ended each PUBLISH (${reason})`
+            : `moqx withdrew the namespace: ${reason}`);
         },
       });
       roomRef.current = broadcast;
@@ -423,6 +433,7 @@ export function App() {
           notice.body = `Authorization test “${AUTHZ_TEST_LABEL[authzTestRef.current]}”: this is expected. ${notice.body}`;
         }
         setWatchNotice(notice);
+        logPub('refused', broadcast.watchOnly.message);
       }
       // Merge — don't replace. Peers whose NAMESPACE arrived during the
       // openStudioBroadcast await already sit in `roster` via onPeerJoined;
@@ -460,15 +471,21 @@ export function App() {
       await room.upgrade({ tokenBytes: base64urlDecode(token.raw), tokenType: token.type });
       setLocalStream(room.getLocalStream());
       setRoster((cur) => (cur[SELF_ID] ? { ...cur, [SELF_ID]: { ...cur[SELF_ID], role: 'host' } } : cur));
-      setPubToken({ phase: 'publishing', expiresAt: token.expiresAt, revalidates: view?.revalSecs !== undefined });
+      const revalidates = view?.revalSecs !== undefined;
+      setPubToken({ phase: 'publishing', expiresAt: token.expiresAt, revalidates });
+      const lifetime = view?.issuedAt !== undefined ? `${Math.round((token.expiresAt - view.issuedAt) / 1000)} s ` : '';
+      logPub('allowed', `pub_token accepted: PUBLISH_NAMESPACE and each PUBLISH allowed until `
+        + `${new Date(token.expiresAt).toLocaleTimeString()} (${lifetime}token, ${revalidates ? 'moqt-reval' : 'no moqt-reval'})`);
     } catch (err) {
       if (err instanceof MoatAuthError) {
         saveSession(null);
         setMoatSession(null);
       }
-      setPubToken({ phase: 'failed', error: explainError(err, { ...errorCtxRef.current, duringSetup: false }) });
+      const error = explainError(err, { ...errorCtxRef.current, duringSetup: false });
+      setPubToken({ phase: 'failed', error });
+      logPub('refused', error.raw);
     }
-  }, [moatSession, catRoom, catProfile, pubLifetime]);
+  }, [moatSession, catRoom, catProfile, pubLifetime, logPub]);
 
   // Picking a room: while live in another room, leave it and join the new one.
   const selectRoom = useCallback((room: StudioRoom) => {
@@ -634,13 +651,8 @@ export function App() {
           onRequest={() => void requestPublish()} />
       ) : null}
       <details className="st-disclosure" style={{ marginTop: 8 }}>
-        <summary>Details</summary>
-        <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>{watchNotice.raw}</div>
-        {pubToken.phase === 'ended' || pubToken.phase === 'failed' ? (
-          <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>
-            {pubToken.phase === 'ended' ? pubToken.reason : pubToken.error.raw}
-          </div>
-        ) : null}
+        <summary>Details{pubLog.length > 1 ? ` · ${pubLog.length} outcomes` : ''}</summary>
+        <PubOutcomeLog entries={pubLog} />
       </details>
     </div>
   ) : null;

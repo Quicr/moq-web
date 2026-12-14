@@ -85,3 +85,32 @@ export function PublishUpgrade({ state, lifetimeSecs, onLifetimeChange, onReques
     </div>
   );
 }
+
+/** One thing the relay decided about our publishing, in the order it happened. */
+export interface PubOutcome {
+  at: number;
+  outcome: 'refused' | 'allowed' | 'expired' | 'ended';
+  text: string;
+}
+
+const OUTCOME_LABEL: Record<PubOutcome['outcome'], string> = {
+  refused: 'Refused',
+  allowed: 'Allowed',
+  expired: 'Expired',
+  ended: 'Ended',
+};
+
+/** Every publishing outcome so far, oldest first. */
+export function PubOutcomeLog({ entries }: { entries: PubOutcome[] }) {
+  return (
+    <ol className="st-outcomes">
+      {entries.map((e, i) => (
+        <li key={i}>
+          <span className="st-mono st-faint">{new Date(e.at).toLocaleTimeString()}</span>
+          <span className={`st-tag ${e.outcome === 'allowed' ? 'green' : 'red'}`}>{OUTCOME_LABEL[e.outcome]}</span>
+          <span className="st-mono st-outcome-text">{e.text}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
