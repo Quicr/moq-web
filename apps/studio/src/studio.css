@@ -366,6 +366,8 @@ details.st-disclosure[open] > summary::before { transform: rotate(90deg); }
 .st-outcomes { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .st-outcomes li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 10px; font-size: 12px; }
 .st-outcome-text { color: var(--st-label-2); overflow-wrap: anywhere; }
+.st-pubtoken { border: 1px solid var(--st-sep); border-radius: var(--st-radius); padding: 10px 12px; background: var(--st-card); }
+.st-pubtoken > summary { font-weight: 500; color: var(--st-label); }
 .st-error-body { color: var(--st-label-2); font-size: 13px; line-height: 1.5; margin-top: 4px; }
 
 @media (max-width: 900px) {

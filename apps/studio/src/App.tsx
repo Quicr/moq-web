@@ -20,6 +20,7 @@ import { CatGrantPanel } from './components/CatGrantPanel';
 import { TopBar } from './components/TopBar';
 import { OrgPicker } from './components/OrgPicker';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
+import { AccessTab, type PubTokenRecord } from './components/AccessTab';
 import { PublishUpgrade, PubOutcomeLog, pubTokenNotice, type PubOutcome, type PubTokenState } from './components/PublishUpgrade';
 import { decodeCat, type CatView } from './cat-inspect';
 import { base64urlDecode } from '@moq-web/cat';
@@ -195,7 +196,11 @@ export function App() {
   // Publishing anyway with a short-lived per-request token, and what the relay said about it.
   const [pubToken, setPubToken] = useState<PubTokenState>({ phase: 'idle' });
   const [pubLifetime, setPubLifetime] = useState(30);
-  const [pubCat, setPubCat] = useState<{ view: CatView; raw: string } | null>(null);
+  // Every pub_token requested in this session, oldest first, with what the relay did with it.
+  const [pubTokens, setPubTokens] = useState<PubTokenRecord[]>([]);
+  const updateLastPubToken = useCallback((patch: Partial<PubTokenRecord>) => {
+    setPubTokens((cur) => (cur.length ? [...cur.slice(0, -1), { ...cur[cur.length - 1], ...patch }] : cur));
+  }, []);
   // What the relay decided about our publishing, oldest first: refused at join, allowed with a
   // pub_token, ended at its expiry, and again for each later request.
   const [pubLog, setPubLog] = useState<PubOutcome[]>([]);
@@ -255,7 +260,7 @@ export function App() {
     setStatus('idle');
     setWatchNotice(null);
     setPubToken({ phase: 'idle' });
-    setPubCat(null);
+    setPubTokens([]);
     setPubLog([]);
     setEntries([]);
     setRoster({});
@@ -420,6 +425,7 @@ export function App() {
           setLocalStream(undefined);
           setRoster((cur) => (cur[SELF_ID] ? { ...cur, [SELF_ID]: { ...cur[SELF_ID], role: 'viewer' } } : cur));
           setPubToken({ phase: 'ended', expired, reason });
+          updateLastPubToken({ status: expired ? 'expired' : 'ended', endedAt: Date.now(), reason });
           logPub(expired ? 'expired' : 'ended', expired
             ? `moqx reset PUBLISH_NAMESPACE with EXPIRED_AUTH_TOKEN and ended each PUBLISH (${reason})`
             : `moqx withdrew the namespace: ${reason}`);
@@ -467,8 +473,15 @@ export function App() {
         { lifetimeSecs: pubLifetime, revalSecs: pubLifetime });
       let view: CatView | null = null;
       try { view = decodeCat(token.raw); } catch { /* undecodable */ }
-      setPubCat(view ? { view, raw: token.raw } : null);
-      await room.upgrade({ tokenBytes: base64urlDecode(token.raw), tokenType: token.type });
+      const tracked = view !== null;
+      if (view) setPubTokens((cur) => [...cur, { view, raw: token.raw, status: 'pending' }]);
+      try {
+        await room.upgrade({ tokenBytes: base64urlDecode(token.raw), tokenType: token.type });
+      } catch (err) {
+        if (tracked) updateLastPubToken({ status: 'refused', endedAt: Date.now(), reason: (err as Error).message });
+        throw err;
+      }
+      if (tracked) updateLastPubToken({ status: 'active' });
       setLocalStream(room.getLocalStream());
       setRoster((cur) => (cur[SELF_ID] ? { ...cur, [SELF_ID]: { ...cur[SELF_ID], role: 'host' } } : cur));
       const revalidates = view?.revalSecs !== undefined;
@@ -485,7 +498,7 @@ export function App() {
       setPubToken({ phase: 'failed', error });
       logPub('refused', error.raw);
     }
-  }, [moatSession, catRoom, catProfile, pubLifetime, logPub]);
+  }, [moatSession, catRoom, catProfile, pubLifetime, logPub, updateLastPubToken]);
 
   // Picking a room: while live in another room, leave it and join the new one.
   const selectRoom = useCallback((room: StudioRoom) => {
@@ -900,29 +913,14 @@ export function App() {
               </>
             ) : null}
             {inspectorTab === 'access' ? (
-              lastCat ? (
-                <CatGrantPanel
-                  cat={lastCat.view}
-                  raw={lastCat.raw}
-                  roomNamespace={lastCat.roomNamespace}
-                  joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
-                  relayUrl={cfg.relay.relays[0]}
-                />
-              ) : (
-                <div className="st-muted st-small">No access token was sent on this join.</div>
-              )
-            ) : null}
-            {inspectorTab === 'access' && pubCat && lastCat ? (
-              <section>
-                <div className="st-section-title">pub_token (sent on each publishing request)</div>
-                <CatGrantPanel
-                  cat={pubCat.view}
-                  raw={pubCat.raw}
-                  roomNamespace={lastCat.roomNamespace}
-                  joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
-                  relayUrl={cfg.relay.relays[0]}
-                />
-              </section>
+              <AccessTab
+                session={lastCat}
+                selfId={SELF_ID}
+                relayUrl={cfg.relay.relays[0]}
+                watchOnly={!!watchNotice}
+                pubToken={pubToken}
+                pubTokens={pubTokens}
+              />
             ) : null}
             {inspectorTab === 'media' ? (
               <>
