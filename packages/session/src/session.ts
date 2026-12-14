@@ -46,6 +46,7 @@ import {
   isIncompleteDecode,
   INVALID_FILTER_CODE,
   StreamResetErrorCodeDraft18,
+  normalizeStreamResetErrorCode,
   normalizeSessionErrorCode,
   normalizeSessionErrorCodeDraft22,
   normalizeSessionErrorCodeDraft23,
@@ -197,6 +198,7 @@ import type {
   FillOptions,
   PublishOptions,
   AnnounceOptions,
+  RequestAuthToken,
   ObjectMetadata,
   ReceivedObjectEvent,
   PublishStatsEvent,
@@ -1721,7 +1723,10 @@ export class MOQTSession {
           return;
         }
         if (!(err instanceof RequestStreamEnded)) {
-          this.endRequest(requestId, 'Request stream reset');
+          // §14 grease: an unknown Stream Reset code reads as INTERNAL_ERROR
+          const code = (err as { streamErrorCode?: number } | null)?.streamErrorCode;
+          this.endRequest(requestId, 'Request stream reset',
+            typeof code === 'number' ? normalizeStreamResetErrorCode(code) : undefined);
           await this.closeRequestStream(requestId);
           return;
         }
@@ -1766,7 +1771,7 @@ export class MOQTSession {
    * delivery for it stops: its publication and, for an accepted PUBLISH,
    * the subscription it created.
    */
-  private endRequest(requestId: bigint, reason = 'Request stream cancelled'): void {
+  private endRequest(requestId: bigint, reason = 'Request stream cancelled', resetCode?: number): void {
     const publication = this.publicationManager.getByRequestId(requestId);
     if (publication) {
       // The publisher resets every open stream of a cancelled subscription (d22 §3.1.2, §11.3.2)
@@ -1785,7 +1790,7 @@ export class MOQTSession {
     this.failFetch(requestId, reason);
     this.incomingRequestKinds.delete(requestId);
     this.goAwayStreams.delete(requestId);
-    this.endNamespaceSubscription(requestId);
+    this.endNamespaceSubscription(requestId, resetCode);
   }
 
   /**
@@ -1813,7 +1818,7 @@ export class MOQTSession {
    * so the announcement is withdrawn (draft-22 §4.1, draft-18 §6.2). Forget
    * it, as `cancelAnnounce` does, and report it as ended.
    */
-  private endAnnouncement(requestId: bigint): void {
+  private endAnnouncement(requestId: bigint, resetCode?: number): void {
     const info = [...this.announcedNamespaces.values()].find((announced) => announced.requestId === requestId);
     if (!info) {
       return;
@@ -1822,12 +1827,14 @@ export class MOQTSession {
     this.announcedNamespaces.delete(namespaceKey(info.namespace));
     this.publicationManager.forgetUnder(info.namespace);
     void this.notifyNamespace(info.namespace, NamespaceChange.WITHDRAWN).catch(() => {});
+    const expired = resetCode === StreamResetErrorCodeDraft18.EXPIRED_AUTH_TOKEN;
     this.emit('namespace-error', {
       kind: 'publish-namespace',
       namespace: info.namespace,
       errorCode: RequestErrorCodeDraft18.INTERNAL_ERROR,
-      reasonPhrase: 'Announcement ended by the peer',
+      reasonPhrase: expired ? 'The authorization token expired' : 'Announcement ended by the peer',
       requestId,
+      resetCode,
     });
   }
 
@@ -1956,12 +1963,12 @@ export class MOQTSession {
    * (draft-22 §4.2.2, draft-18 §10.18). A stream that never got a response
    * failed the request. The stream of a PUBLISH_NAMESPACE withdraws it.
    */
-  private endNamespaceSubscription(requestId: bigint): void {
+  private endNamespaceSubscription(requestId: bigint, resetCode?: number): void {
     this.incomingNamespaces.remove(requestId);
     this.incomingTrackSubs.remove(requestId);
     const request = this.outgoingRequests.get(requestId);
     if (request?.kind === 'publish-namespace') {
-      this.endAnnouncement(requestId);
+      this.endAnnouncement(requestId, resetCode);
       return;
     }
     const subscriptionId = this.namespaceSubscriptionByRequestId.get(requestId);
@@ -5537,7 +5544,7 @@ export class MOQTSession {
 
     if (this.isDraft18) {
       // Draft-18: Send PUBLISH_NAMESPACE on per-request bidi stream
-      await this.announceNamespaceDraft18(requestId, namespace, namespaceStr, announceInfo);
+      await this.announceNamespaceDraft18(requestId, namespace, namespaceStr, announceInfo, options?.authToken);
     } else {
       // Draft-14/16: Send on control stream
       const publishNamespaceMessage: PublishNamespaceMessage = {
@@ -5587,12 +5594,18 @@ export class MOQTSession {
     requestId: bigint,
     namespace: string[],
     namespaceStr: string,
-    announceInfo: AnnouncedNamespaceInfo
+    announceInfo: AnnouncedNamespaceInfo,
+    authToken?: RequestAuthToken
   ): Promise<void> {
+    // §8.9: draft-22 carries Authorization Tokens in `authTokens`; draft-18 in a parameter
+    const authBytes = authToken ? encodeDraft18AuthBytes(authToken) : undefined;
     const publishNsMessage: PublishNamespaceMessageDraft18 = {
       type: MessageTypeDraft18.PUBLISH_NAMESPACE,
       requestId,
       trackNamespacePrefix: namespace,
+      ...(authBytes && (this.isDraft22
+        ? { authTokens: [authBytes] }
+        : { parameters: new Map([[RequestParameterDraft18.AUTHORIZATION_TOKEN, authBytes]]) })),
     };
 
     const encoded = this.codec.encodeControlMessage(publishNsMessage);

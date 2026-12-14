@@ -13,6 +13,8 @@ import type { CatProfile } from '@moq-web/app-kit';
 
 const CLAIM_MOQT_01 = 327;
 const CLAIM_MOQT_02 = -65537;
+/** `moqt-reval`: draft-02's private-use placeholder, as catapult and moqx read it. */
+const CLAIM_MOQT_REVAL_02 = -65538;
 
 const ACTIONS_01: Record<number, string> = {
   0: 'CLIENT_SETUP', 1: 'SERVER_SETUP', 2: 'PUBLISH_NAMESPACE', 3: 'SUBSCRIBE_NAMESPACE',
@@ -40,6 +42,8 @@ export interface CatView {
   sub?: string;
   aud: string[];
   expiresAt?: number;
+  /** `moqt-reval` interval in seconds: the relay ends what the token authorized when it expires. */
+  revalSecs?: number;
   scopes: CatScopeView[];
 }
 
@@ -104,6 +108,7 @@ export function decodeCat(raw: string): CatView {
 
   const aud = get(claims, 3);
   const exp = get(claims, 4);
+  const reval = get(claims, CLAIM_MOQT_REVAL_02);
   return {
     profile,
     bytes: bytes.length,
@@ -112,6 +117,7 @@ export function decodeCat(raw: string): CatView {
     sub: str(get(claims, 2)),
     aud: Array.isArray(aud) ? aud.map((a) => str(a) ?? '?') : aud !== undefined ? [str(aud) ?? '?'] : [],
     expiresAt: typeof exp === 'number' || typeof exp === 'bigint' ? Number(exp) * 1000 : undefined,
+    revalSecs: profile === 'c4m-02' && (typeof reval === 'number' || typeof reval === 'bigint') ? Number(reval) : undefined,
     scopes: scopes.map((s) => scopeView(s, names)),
   };
 }

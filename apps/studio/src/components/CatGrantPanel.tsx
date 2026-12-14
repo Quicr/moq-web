@@ -92,6 +92,9 @@ export function CatGrantPanel({ cat, raw, roomNamespace, joinNamespace, relayUrl
             <dt>Audience</dt><dd>{cat.aud.join(', ') || '–'}</dd>
             <dt>Sent to</dt><dd>{relay}</dd>
             <dt>Expires</dt><dd>{cat.expiresAt ? new Date(cat.expiresAt).toLocaleTimeString() : '–'}</dd>
+            {cat.revalSecs !== undefined ? (
+              <><dt>moqt-reval</dt><dd>{cat.revalSecs} s: the relay ends what it authorized at expiry</dd></>
+            ) : null}
           </dl>
         </div>
       </section>

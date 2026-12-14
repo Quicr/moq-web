@@ -425,6 +425,11 @@ export interface NamespaceErrorEvent {
   retryAfterMs?: number;
   /** Where to retry, for a REDIRECT error (draft-22 §9.4.1) */
   redirect?: RequestRedirect;
+  /**
+   * Stream Reset code, when the peer ended the request by resetting its stream
+   * (draft-18 and later); EXPIRED_AUTH_TOKEN means the token authorizing it expired.
+   */
+  resetCode?: number;
 }
 
 /**
@@ -603,6 +608,8 @@ export interface AnnounceOptions {
    * "no expiration"; `undefined` omits the parameter entirely.
    */
   expires?: number;
+  /** Per-request authorization token, sent on PUBLISH_NAMESPACE (draft-18 and later) */
+  authToken?: RequestAuthToken;
 }
 
 /**

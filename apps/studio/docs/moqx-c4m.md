@@ -478,6 +478,31 @@ can see why the relay refused it. Results against moqx `main` on eng-4:
 | Subscribe-only token | moat CAT with `role: subscriber` | Joins as a viewer, with a **Watching only** notice instead of an error card: SETUP and SUBSCRIBE_NAMESPACE pass, the relay refuses Studio's first PUBLISH, and Studio publishes nothing else. You see and hear the room; nobody sees you |
 | No token | no `AUTHORIZATION_TOKEN` in SETUP | **Access token required**. moqx closes the connection without a reason; the browser only sees `Connection lost`, so Studio explains it from what it sent. moqx logs `Authorization failed … reason=missing authorization token` |
 
+### Request publish rights (a per-request token)
+
+A viewer who joined with a subscribe-only token can publish on the same connection.
+The **Watching only** notice has a **Request publish rights** button and a *pub_token
+lifetime* field (seconds; default 30, at least 10).
+
+1. Studio asks moat for a `publisher` token for the room, with
+   `lifetime_secs` and `reval_secs` both set to that lifetime. The token carries
+   `moqt-reval` (claim `-65538`).
+2. Studio sends that token as the AUTHORIZATION_TOKEN of its own PUBLISH_NAMESPACE
+   and of every PUBLISH: the event timeline, video, audio, media timeline and catalog.
+   The session keeps its SETUP token; its grants still only allow watching.
+3. moqx (`allow_request_token_override: true`) verifies each request's token and
+   allows the request because that token covers PUBLISH. Others now see and hear the
+   viewer. The Access tab shows this token as *pub_token*.
+4. When it expires, **moqx** ends the publishing, because the token carries
+   `moqt-reval`. It resets the PUBLISH_NAMESPACE request stream with `EXPIRED_AUTH_TOKEN`
+   and ends each PUBLISH, so the others get PUBLISH_DONE. Studio reacts to that reset:
+   it stops its tracks and camera and shows **pub_token expired**. Studio keeps no
+   timer of its own; the notice reflects what the relay did.
+
+Without `moqt-reval` (a moat without `reval_secs`), moqx refuses only new requests
+after `exp`, and publishing that was already accepted keeps running. The notice says
+which kind of token it got.
+
 Why a refused SETUP shows up as "Connection lost": moqx does close the session with
 CLOSE_WEBTRANSPORT_SESSION (code 2, UNAUTHORIZED, empty reason). But proxygen, which moqx uses
 through moxygen, sends STOP_SENDING on the WebTransport CONNECT stream in the same packet,

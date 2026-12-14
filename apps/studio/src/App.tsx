@@ -20,7 +20,9 @@ import { CatGrantPanel } from './components/CatGrantPanel';
 import { TopBar } from './components/TopBar';
 import { OrgPicker } from './components/OrgPicker';
 import { AuthzTestPanel, type AuthzTest } from './components/AuthzTestPanel';
+import { PublishUpgrade, pubTokenNotice, type PubTokenState } from './components/PublishUpgrade';
 import { decodeCat, type CatView } from './cat-inspect';
+import { base64urlDecode } from '@moq-web/cat';
 import { PeerAudioPlayer } from './audio-player';
 import { explainError, explainWatchOnly, type ErrorContext, type StudioError } from './errors';
 import './studio.css';
@@ -190,6 +192,10 @@ export function App() {
   const [error, setError] = useState<StudioError | null>(null);
   // Joined, but the relay refused our PUBLISH: watching only.
   const [watchNotice, setWatchNotice] = useState<StudioError | null>(null);
+  // Publishing anyway with a short-lived per-request token, and what the relay said about it.
+  const [pubToken, setPubToken] = useState<PubTokenState>({ phase: 'idle' });
+  const [pubLifetime, setPubLifetime] = useState(30);
+  const [pubCat, setPubCat] = useState<{ view: CatView; raw: string } | null>(null);
   const statusRef = useRef<StatusState>('idle');
   statusRef.current = status;
   // What the current join attempt sent, so a failure can be explained.
@@ -242,6 +248,8 @@ export function App() {
     setLiveRoomId(null);
     setStatus('idle');
     setWatchNotice(null);
+    setPubToken({ phase: 'idle' });
+    setPubCat(null);
     setEntries([]);
     setRoster({});
     setLocalStream(undefined);
@@ -400,6 +408,12 @@ export function App() {
           fail(err);
           setStatus('error');
         },
+        // The relay ended the publishing a pub_token authorized: say what it reported.
+        onPublishingEnded: ({ expired, reason }) => {
+          setLocalStream(undefined);
+          setRoster((cur) => (cur[SELF_ID] ? { ...cur, [SELF_ID]: { ...cur[SELF_ID], role: 'viewer' } } : cur));
+          setPubToken({ phase: 'ended', expired, reason });
+        },
       });
       roomRef.current = broadcast;
       setLocalStream(broadcast.getLocalStream());
@@ -429,6 +443,32 @@ export function App() {
       setStatus('error');
     }
   }, [cfg, disconnect, publishMedia, roomId, roomNamespace, roomNamespaceStr, org, catRequired, catProfile, moatSession, catRoom, authzTest, fail]);
+
+  // A viewer asks moat for a short-lived publisher token (with moqt-reval) and
+  // sends it on its own PUBLISH_NAMESPACE and PUBLISH requests. The relay
+  // authorizes those with it, and ends them when it expires.
+  const requestPublish = useCallback(async () => {
+    const room = roomRef.current;
+    if (!room || !moatSession || !catRoom) return;
+    setPubToken({ phase: 'requesting' });
+    try {
+      const token = await mintCat(moatSession, catRoom, catProfile ?? undefined, 'publisher',
+        { lifetimeSecs: pubLifetime, revalSecs: pubLifetime });
+      let view: CatView | null = null;
+      try { view = decodeCat(token.raw); } catch { /* undecodable */ }
+      setPubCat(view ? { view, raw: token.raw } : null);
+      await room.upgrade({ tokenBytes: base64urlDecode(token.raw), tokenType: token.type });
+      setLocalStream(room.getLocalStream());
+      setRoster((cur) => (cur[SELF_ID] ? { ...cur, [SELF_ID]: { ...cur[SELF_ID], role: 'host' } } : cur));
+      setPubToken({ phase: 'publishing', expiresAt: token.expiresAt, revalidates: view?.revalSecs !== undefined });
+    } catch (err) {
+      if (err instanceof MoatAuthError) {
+        saveSession(null);
+        setMoatSession(null);
+      }
+      setPubToken({ phase: 'failed', error: explainError(err, { ...errorCtxRef.current, duringSetup: false }) });
+    }
+  }, [moatSession, catRoom, catProfile, pubLifetime]);
 
   // Picking a room: while live in another room, leave it and join the new one.
   const selectRoom = useCallback((room: StudioRoom) => {
@@ -506,7 +546,7 @@ export function App() {
   };
 
   const tiles: MediaTile[] = [
-    ...(publishMedia && !watchNotice ? [{ peerId: SELF_ID, isSelf: true }] : []),
+    ...(publishMedia && (!watchNotice || pubToken.phase === 'publishing') ? [{ peerId: SELF_ID, isSelf: true }] : []),
     ...Object.keys(roster)
       .filter((id) => id !== SELF_ID && peerHasVideo(id))
       .map((id) => ({ peerId: id, isSelf: false })),
@@ -584,13 +624,23 @@ export function App() {
     </div>
   ) : null;
 
+  const pubNotice = pubTokenNotice(pubToken);
   const watchCard = watchNotice ? (
-    <div className="st-error st-notice" role="status">
-      <div className="st-error-title">{watchNotice.title}</div>
-      <div className="st-error-body">{watchNotice.body}</div>
+    <div className={`st-error st-notice${pubNotice?.tone === 'warn' ? ' warn' : ''}`} role="status">
+      <div className="st-error-title">{pubNotice?.title ?? watchNotice.title}</div>
+      <div className="st-error-body">{pubNotice?.body ?? watchNotice.body}</div>
+      {catRequired ? (
+        <PublishUpgrade state={pubToken} lifetimeSecs={pubLifetime} onLifetimeChange={setPubLifetime}
+          onRequest={() => void requestPublish()} />
+      ) : null}
       <details className="st-disclosure" style={{ marginTop: 8 }}>
         <summary>Details</summary>
         <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>{watchNotice.raw}</div>
+        {pubToken.phase === 'ended' || pubToken.phase === 'failed' ? (
+          <div className="st-mono st-muted" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>
+            {pubToken.phase === 'ended' ? pubToken.reason : pubToken.error.raw}
+          </div>
+        ) : null}
       </details>
     </div>
   ) : null;
@@ -850,6 +900,18 @@ export function App() {
                 <div className="st-muted st-small">No access token was sent on this join.</div>
               )
             ) : null}
+            {inspectorTab === 'access' && pubCat && lastCat ? (
+              <section>
+                <div className="st-section-title">pub_token (sent on each publishing request)</div>
+                <CatGrantPanel
+                  cat={pubCat.view}
+                  raw={pubCat.raw}
+                  roomNamespace={lastCat.roomNamespace}
+                  joinNamespace={`${lastCat.roomNamespace}/${SELF_ID}`}
+                  relayUrl={cfg.relay.relays[0]}
+                />
+              </section>
+            ) : null}
             {inspectorTab === 'media' ? (
               <>
                 <section>
@@ -900,7 +962,7 @@ export function App() {
         roomName={roomLabel}
         people={peerCount + 1}
         selfId={SELF_ID}
-        watchOnly={!!watchNotice}
+        badge={watchNotice ? (pubToken.phase === 'publishing' ? 'pub_token' : 'Watching') : undefined}
         session={catRequired ? moatSession : null}
         shareCopied={shareCopied}
         onShare={shareRoom}

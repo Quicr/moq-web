@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { MOQTransport, MessageTypeDraft18 } from '@moq-web/core';
+import { MOQTransport, MessageTypeDraft18, StreamResetErrorCodeDraft18 } from '@moq-web/core';
 
 import { MOQTSession } from './session.js';
 
@@ -47,7 +47,11 @@ function makeSession(draft: Draft) {
     session,
     internals,
     send: (message: unknown) => controller.enqueue(internals.codec.encodeControlMessage(message)),
-    end: { fin: () => controller.close(), reset: () => controller.error(new Error('stream reset by peer')) },
+    end: {
+      fin: () => controller.close(),
+      reset: () => controller.error(new Error('stream reset by peer')),
+      resetWith: (code: number) => controller.error(Object.assign(new Error('stream reset by peer'), { streamErrorCode: code })),
+    },
   };
 }
 
@@ -87,6 +91,24 @@ describe.each(['draft-18', 'draft-22', 'draft-23'] as const)('the peer ends a re
       expect(internals.namespaceSubscriptions.size).toBe(0);
       expect(internals.activeRequestStreams.size).toBe(0);
     });
+  });
+
+  it('reports EXPIRED_AUTH_TOKEN when the peer withdraws our PUBLISH_NAMESPACE for an expired token', async () => {
+    const { session, send, end } = makeSession(draft);
+    const errors = vi.fn();
+    session.on('namespace-error', errors);
+    send(requestOk);
+    await session.announceNamespace(['room']);
+
+    end.resetWith(StreamResetErrorCodeDraft18.EXPIRED_AUTH_TOKEN);
+    await tick();
+
+    expect(session.getAnnouncedNamespaces()).toHaveLength(0);
+    expect(errors).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'publish-namespace',
+      resetCode: StreamResetErrorCodeDraft18.EXPIRED_AUTH_TOKEN,
+      reasonPhrase: 'The authorization token expired',
+    }));
   });
 
   it('fails our FETCH when its request stream is reset', async () => {

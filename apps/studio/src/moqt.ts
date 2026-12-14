@@ -20,7 +20,8 @@ import {
   type MediaTimelinePoint,
   type FullCatalog,
 } from '@moq-web/msf';
-import type { IncomingPublishEvent, RequestRejectedError } from '@moq-web/session';
+import type { IncomingPublishEvent, RequestAuthToken, RequestRejectedError } from '@moq-web/session';
+import { StreamResetErrorCodeDraft18 } from '@moq-web/core';
 import { isScopeRefusal } from './errors';
 
 const EVENT_TRACK = 'timeline';
@@ -104,6 +105,13 @@ export interface StudioBroadcast {
    * token) while letting us watch: we joined without publishing anything.
    */
   watchOnly?: RequestRejectedError;
+  /**
+   * Start publishing in a watch-only session by attaching `authToken` to each
+   * publishing request (PUBLISH_NAMESPACE and every PUBLISH). The relay
+   * authorizes them with that token; the session's own grants are unchanged.
+   * Rejects if the relay refuses any of them.
+   */
+  upgrade: (authToken: RequestAuthToken) => Promise<void>;
   emitEvent: (evt: TimelineEvent) => Promise<void>;
   getLocalStream: () => MediaStream | undefined;
   setLocalMuted: (muted: boolean) => void;
@@ -139,6 +147,12 @@ export interface OpenStudioOptions {
   /** Fires when a peer's mediatimeline track lands a new keyframe entry. */
   onPeerMediaTimeline?: (peerId: string, point: MediaTimelinePoint) => void;
   onError: (err: Error) => void;
+  /**
+   * The relay withdrew our namespace and ended our publishing, e.g. because the
+   * request token that authorized it expired (`expired`: the request stream was
+   * reset with EXPIRED_AUTH_TOKEN). Studio has stopped its tracks and camera.
+   */
+  onPublishingEnded?: (info: { expired: boolean; reason: string }) => void;
   signal?: AbortSignal;
 }
 
@@ -399,79 +413,93 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
   // first PUBLISH refused. Stay in the room to watch rather than fail the join,
   // and publish nothing else: no media, catalog or namespace announce.
   let watchOnly: RequestRejectedError | undefined;
-  const trackAlias = await session.publish(selfNamespace, EVENT_TRACK, {
+  const publishEventTrack = (authToken?: RequestAuthToken) => session.publish(selfNamespace, EVENT_TRACK, {
     deliveryMode: 'stream',
     deliveryTimeout: 0,
     skipForwardWait: true,
     priority: opts.transport.publisher.publisherPriority,
-  }).catch(async (err: unknown) => {
+    authToken,
+  });
+  let trackAlias = await publishEventTrack().catch(async (err: unknown) => {
     if (!isScopeRefusal(err) || !(roomSent && await roomAnswer)) throw err;
     watchOnly = err;
     return undefined;
   });
-  const publishing = trackAlias !== undefined;
 
   let localStream: MediaStream | undefined;
   let videoTrackAlias: bigint | undefined;
+  let audioTrackAlias: bigint | undefined;
   let mediaTimelineAlias: bigint | undefined;
-  const publishStartMs = performance.now();
+  let publishStartMs = 0;
   let mediaTimelineSeq = 0;
-  if (publishing && opts.publishMedia) {
-    try {
-      localStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 1280, height: 720 },
-        audio: true,
-      });
-      // Cloudflare's draft-18 relay rejects a PUBLISH carrying
-      // SUBGROUP_DELIVERY_TIMEOUT / DYNAMIC_GROUPS with REQUEST_ERROR 3
-      // ("track extensions not supported"); send publisher priority only.
-      const publishConfig: MediaConfig = isCloudflare
-        ? { ...MEDIA_CONFIG, deliveryTimeout: 0, dynamicGroups: false }
-        : MEDIA_CONFIG;
-      videoTrackAlias = await mediaSession.publish(selfNamespace, VIDEO_TRACK, localStream, {
-        ...publishConfig,
-        audioEnabled: false,
-      });
-      await mediaSession.publish(selfNamespace, AUDIO_TRACK, localStream, {
-        ...publishConfig,
-        videoEnabled: false,
-      });
-      mediaTimelineAlias = await session.publish(selfNamespace, MEDIA_TIMELINE_TRACK, {
-        deliveryMode: 'stream',
-        deliveryTimeout: 0,
-        skipForwardWait: true,
-        priority: opts.transport.publisher.publisherPriority,
-      });
-      // Emit a mediatimeline entry each time the video track lands a keyframe
-      // (draft-18 marks keyframes as objectId === 0 in a fresh group). PTS is a
-      // monotonic offset from `publishStartMs`; wallclock is Date.now().
-      mediaSession.on('publish-stats', (stats) => {
-        if (stats.type !== 'video' || stats.objectId !== 0) return;
-        if (videoTrackAlias === undefined || stats.trackAlias !== videoTrackAlias.toString()) return;
-        if (mediaTimelineAlias === undefined) return;
-        const mediaPTS = performance.now() - publishStartMs;
-        const point: MediaTimelinePoint = {
-          mediaPTS,
-          groupId: stats.groupId,
-          objectId: 0,
-          wallclockTime: Date.now(),
-        };
-        const entry = encodeMediaTimelineEntry(point);
-        const seq = mediaTimelineSeq++;
-        void session.sendObject(
-          mediaTimelineAlias,
-          encoder.encode(JSON.stringify(entry)),
-          { groupId: seq, objectId: 0 },
-        ).catch((err) => opts.onError(err instanceof Error ? err : new Error(String(err))));
-      });
-    } catch (err) {
-      opts.onError(err instanceof Error ? err : new Error(String(err)));
-    }
-  }
 
-  if (publishing) {
+  // Emit a mediatimeline entry each time the video track lands a keyframe
+  // (draft-18 marks keyframes as objectId === 0 in a fresh group). PTS is a
+  // monotonic offset from `publishStartMs`; wallclock is Date.now().
+  mediaSession.on('publish-stats', (stats) => {
+    if (stats.type !== 'video' || stats.objectId !== 0) return;
+    if (videoTrackAlias === undefined || stats.trackAlias !== videoTrackAlias.toString()) return;
+    if (mediaTimelineAlias === undefined) return;
+    const mediaPTS = performance.now() - publishStartMs;
+    const point: MediaTimelinePoint = {
+      mediaPTS,
+      groupId: stats.groupId,
+      objectId: 0,
+      wallclockTime: Date.now(),
+    };
+    const entry = encodeMediaTimelineEntry(point);
+    const seq = mediaTimelineSeq++;
+    void session.sendObject(
+      mediaTimelineAlias,
+      encoder.encode(JSON.stringify(entry)),
+      { groupId: seq, objectId: 0 },
+    ).catch((err) => opts.onError(err instanceof Error ? err : new Error(String(err))));
+  });
+
+  // Everything published after the event track: camera and microphone, the
+  // media timeline, the catalog, then the namespace announce. `authToken` rides
+  // on each of those requests (the upgrade); at join there is none. At join a
+  // media failure is reported and a catalog failure ignored; `strict` (the
+  // upgrade) throws either, since the relay refusing them means no upgrade.
+  const publishRest = async (authToken: RequestAuthToken | undefined, strict: boolean) => {
+    publishStartMs = performance.now();
+    if (opts.publishMedia) {
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 1280, height: 720 },
+          audio: true,
+        });
+        // Cloudflare's draft-18 relay rejects a PUBLISH carrying
+        // SUBGROUP_DELIVERY_TIMEOUT / DYNAMIC_GROUPS with REQUEST_ERROR 3
+        // ("track extensions not supported"); send publisher priority only.
+        const publishConfig: MediaConfig = isCloudflare
+          ? { ...MEDIA_CONFIG, deliveryTimeout: 0, dynamicGroups: false }
+          : MEDIA_CONFIG;
+        videoTrackAlias = await mediaSession.publish(selfNamespace, VIDEO_TRACK, localStream, {
+          ...publishConfig,
+          audioEnabled: false,
+          authToken,
+        });
+        audioTrackAlias = await mediaSession.publish(selfNamespace, AUDIO_TRACK, localStream, {
+          ...publishConfig,
+          videoEnabled: false,
+          authToken,
+        });
+        mediaTimelineAlias = await session.publish(selfNamespace, MEDIA_TIMELINE_TRACK, {
+          deliveryMode: 'stream',
+          deliveryTimeout: 0,
+          skipForwardWait: true,
+          priority: opts.transport.publisher.publisherPriority,
+          authToken,
+        });
+      } catch (err) {
+        if (strict) throw err;
+        opts.onError(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+
     try {
-      await msfSession.startCatalogPublishing();
+      await msfSession.startCatalogPublishing({ authToken });
       const builder = createCatalog().generatedAt();
       if (opts.publishMedia && localStream) {
         builder.addVideoTrack({
@@ -509,16 +537,52 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
       }
       await msfSession.publishCatalog(catalog);
     } catch (err) {
-      void err;
+      if (strict) throw err;
     }
-    await session.announceNamespace(selfNamespace, { deliveryMode: 'stream' });
+    await session.announceNamespace(selfNamespace, { deliveryMode: 'stream', authToken });
+  };
+
+  if (trackAlias !== undefined) {
+    await publishRest(undefined, false);
   }
+
+  // Undo publishRest and the event track, back to watching: what the relay has
+  // already ended, it ignores.
+  const stopPublishing = async () => {
+    const tracks = [videoTrackAlias, audioTrackAlias];
+    const own = [trackAlias, mediaTimelineAlias];
+    trackAlias = videoTrackAlias = audioTrackAlias = mediaTimelineAlias = undefined;
+    for (const alias of tracks) if (alias !== undefined) await mediaSession.unpublish(alias).catch(() => {});
+    for (const alias of own) if (alias !== undefined) await session.unpublish(alias).catch(() => {});
+    await msfSession.stopCatalogPublishing().catch(() => {});
+    for (const track of localStream?.getTracks() ?? []) track.stop();
+    localStream = undefined;
+  };
+
+  // The relay withdrawing our namespace ends our publishing; with moqt-reval it
+  // does so when the token that authorized it expires.
+  session.on('namespace-error', (evt) => {
+    if (evt.kind !== 'publish-namespace' || evt.namespace.join('/') !== selfNamespaceStr) return;
+    if (trackAlias === undefined) return;
+    const expired = evt.resetCode === StreamResetErrorCodeDraft18.EXPIRED_AUTH_TOKEN;
+    void stopPublishing().then(() => opts.onPublishingEnded?.({ expired, reason: evt.reasonPhrase }));
+  });
 
   let seq = 0;
   return {
     namespace: selfNamespace,
     connected,
     watchOnly,
+    upgrade: async (authToken) => {
+      if (trackAlias !== undefined) throw new Error('Already publishing');
+      try {
+        trackAlias = await publishEventTrack(authToken);
+        await publishRest(authToken, true);
+      } catch (err) {
+        await stopPublishing();
+        throw err;
+      }
+    },
     emitEvent: async (evt) => {
       if (trackAlias === undefined) {
         opts.onEvent(opts.selfId, evt);
@@ -536,7 +600,7 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
     },
     getLocalStream: () => localStream,
     setLocalMuted: (muted) => {
-      if (!publishing) return;
+      if (trackAlias === undefined) return;
       localStream?.getAudioTracks().forEach((t) => { t.enabled = !muted; });
       // Signal the state change to peers with a catalog delta flipping the
       // audio track's `isLive` flag (MSF §7 update). Peers ignore the flag
@@ -549,7 +613,7 @@ export async function openStudioBroadcast(opts: OpenStudioOptions): Promise<Stud
       );
     },
     setLocalVideoOff: (off) => {
-      if (!publishing) return;
+      if (trackAlias === undefined) return;
       localStream?.getVideoTracks().forEach((t) => { t.enabled = !off; });
       const delta = createDelta()
         .update(VIDEO_TRACK, { isLive: !off })
