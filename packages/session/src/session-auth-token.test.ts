@@ -4,8 +4,8 @@
 /**
  * Draft-18 §10.2.2 AUTHORIZATION_TOKEN request-parameter wiring.
  *
- * SUBSCRIBE and FETCH accept a per-request `authToken` in the caller-facing
- * options bag. These tests capture the encoded request bytes and confirm the
+ * SUBSCRIBE, FETCH and PUBLISH_NAMESPACE accept a per-request `authToken` in
+ * the caller-facing options bag. These tests capture the encoded request bytes and confirm the
  * codec-decoded parameter map carries the token payload verbatim, so a peer
  * can validate the token via `decodeDraft18AuthToken()`.
  */
@@ -19,6 +19,7 @@ import {
   RequestParameterDraft18,
   type ControlMessageDraft18,
   type FetchMessageDraft18,
+  type PublishNamespaceMessageDraft18,
   type SubscribeMessageDraft18,
   DEFAULT_DRAFT,
 } from '@moq-web/core';
@@ -117,6 +118,37 @@ describe.skipIf(!IS_DRAFT_18)('draft-18 §10.2.2 AUTHORIZATION_TOKEN wiring', ()
     const paramBytes = m.parameters!.get(RequestParameterDraft18.AUTHORIZATION_TOKEN);
     expect(paramBytes).toBeDefined();
     const token = decodeDraft18AuthToken(paramBytes!);
+    expect(token.tokenValue).toEqual(tokenBytes);
+  });
+
+  it('propagates AnnounceOptions.authToken into the PUBLISH_NAMESPACE parameter map', async () => {
+    const session = makeReadySession();
+    const chunks = stubSendAndCapture(session, {
+      type: MessageTypeDraft18.REQUEST_OK,
+      requestId: 0n,
+    } as unknown as ControlMessageDraft18);
+
+    const tokenBytes = new Uint8Array([0xd2, 0x84, 0x48]);
+
+    await (session as unknown as {
+      announceNamespaceDraft18: (
+        requestId: bigint,
+        namespace: string[],
+        namespaceStr: string,
+        announceInfo: object,
+        authToken: { tokenBytes: Uint8Array; tokenType?: number },
+      ) => Promise<void>;
+    }).announceNamespaceDraft18(0n, ['room', 'me'], 'room/me', { acknowledged: false }, {
+      tokenBytes, tokenType: 1,
+    });
+
+    expect(chunks.length).toBeGreaterThan(0);
+    const [decoded] = Draft18MessageCodec.decode(chunks[0]);
+    const m = decoded as PublishNamespaceMessageDraft18;
+    expect(m.trackNamespacePrefix).toEqual(['room', 'me']);
+    const token = decodeDraft18AuthToken(m.parameters!.get(RequestParameterDraft18.AUTHORIZATION_TOKEN)!);
+    expect(token.aliasType).toBe(3); // USE_VALUE
+    expect(token.tokenType).toBe(1);
     expect(token.tokenValue).toEqual(tokenBytes);
   });
 

@@ -359,6 +359,10 @@ details.st-disclosure[open] > summary::before { transform: rotate(90deg); }
 .st-error { border: 1px solid var(--st-sep); border-left: 3px solid var(--st-red); border-radius: var(--st-radius); background: var(--st-card); padding: 14px 16px; }
 .st-error-title { font-weight: 600; font-size: 15px; }
 .st-notice { border-left-color: var(--st-accent); }
+.st-notice.warn { border-left-color: var(--st-orange); }
+.st-upgrade { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.st-upgrade-lifetime { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.st-upgrade-lifetime input.st-field { flex: none; width: 80px; }
 .st-error-body { color: var(--st-label-2); font-size: 13px; line-height: 1.5; margin-top: 4px; }
 
 @media (max-width: 900px) {

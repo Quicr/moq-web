@@ -56,8 +56,8 @@ export interface TopBarProps {
   /** Everyone in the room, you included. */
   people: number;
   selfId: string;
-  /** Joined without publishing: the relay refused our PUBLISH. */
-  watchOnly: boolean;
+  /** A short tag after the room, e.g. “Watching” when the relay refused our PUBLISH. */
+  badge?: string;
   session: MoatSession | null;
   shareCopied: boolean;
   onShare: () => void;
@@ -66,7 +66,7 @@ export interface TopBarProps {
 }
 
 /** Studio's bar: name on the left; live room, account, appearance and settings on the right. */
-export function TopBar({ status, roomName, people, selfId, watchOnly, session, shareCopied, onShare, onSignOut, onSettings }: TopBarProps) {
+export function TopBar({ status, roomName, people, selfId, badge, session, shareCopied, onShare, onSignOut, onSettings }: TopBarProps) {
   const live = status === 'ready';
   return (
     <header className="st-topbar">
@@ -81,7 +81,7 @@ export function TopBar({ status, roomName, people, selfId, watchOnly, session, s
           <span className="st-dot live" />
           <span className="st-live-room">{roomName}</span>
           <span className="st-faint">· {people} {people === 1 ? 'person' : 'people'}</span>
-          {watchOnly ? <span className="st-tag">Watching</span> : null}
+          {badge ? <span className="st-tag">{badge}</span> : null}
         </span>
       ) : status === 'connecting' ? (
         <span className="st-live-pill"><span className="st-dot connecting" />Joining {roomName}…</span>

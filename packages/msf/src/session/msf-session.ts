@@ -196,9 +196,10 @@ export class MSFSession {
   }
 
   /**
-   * Start publishing the catalog track
+   * Start publishing the catalog track. `authToken` rides on its PUBLISH, for a
+   * relay that authorizes the request with it rather than the session's token.
    */
-  async startCatalogPublishing(): Promise<void> {
+  async startCatalogPublishing(options?: Pick<CatalogPublishOptions, 'authToken'>): Promise<void> {
     if (this.catalogPublisher) {
       throw new Error('Already publishing catalog');
     }
@@ -206,7 +207,7 @@ export class MSFSession {
     this.catalogPublisher = createCatalogPublisher(
       this.session,
       this.namespace,
-      this.config.catalogPublishOptions
+      { ...this.config.catalogPublishOptions, ...options }
     );
 
     await this.catalogPublisher.start();

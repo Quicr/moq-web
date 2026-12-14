@@ -8,7 +8,7 @@
  */
 
 import { Logger, isDraftAtLeast } from '@moq-web/core';
-import type { FillOptions, MOQTSession, SubscribeOptions } from '@moq-web/session';
+import type { FillOptions, MOQTSession, RequestAuthToken, SubscribeOptions } from '@moq-web/session';
 import { CATALOG_TRACK_NAME } from '../version.js';
 import { parseCatalogFromBytes, serializeCatalogToBytes } from '../catalog/index.js';
 import { applyDelta } from '../catalog/delta.js';
@@ -62,6 +62,8 @@ export interface CatalogPublishOptions {
   groupNumbering?: GroupNumberingStrategy;
   /** Republish interval in ms (0 = disabled). Republishes catalog periodically with new groupId */
   republishIntervalMs?: number;
+  /** Per-request authorization token, sent on the catalog track's PUBLISH */
+  authToken?: RequestAuthToken;
 }
 
 /**
@@ -256,6 +258,7 @@ export class CatalogPublisher {
   private currentCatalog: FullCatalog | null = null;
   private republishIntervalMs: number;
   private republishTimer: ReturnType<typeof setInterval> | null = null;
+  private authToken: RequestAuthToken | undefined;
 
   constructor(
     session: MOQTSession,
@@ -268,6 +271,7 @@ export class CatalogPublisher {
       options.groupNumbering ?? 'epoch'
     );
     this.republishIntervalMs = options.republishIntervalMs ?? 0;
+    this.authToken = options.authToken;
   }
 
   /**
@@ -287,7 +291,7 @@ export class CatalogPublisher {
     this.trackAlias = await this.session.publish(
       this.namespace,
       CATALOG_TRACK_NAME,
-      { deliveryMode: 'stream' }
+      { deliveryMode: 'stream', authToken: this.authToken }
     );
   }
 

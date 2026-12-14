@@ -203,22 +203,30 @@ export async function createStudioRoom(
  * Mint a CAT for `room`. Moat auto-joins the user to public rooms (and to
  * sign-in-required rooms for IdP users). Studio always publishes its timeline
  * and catalog, so it asks for publish + subscribe scopes; `subscriber` is
- * only for the authorization test, where the relay then refuses PUBLISH.
+ * for the authorization test, where the relay then refuses PUBLISH, and
+ * `publisher` for the publish token a viewer attaches to its requests.
  *
  * `profile` names the relay Studio connects to (`relayFor`): moat mints that
  * relay's encoding and audience, c4m-01 for Cloudflare, c4m-02 for moqx.
+ * `lifetimeSecs` asks for a shorter lifetime than moat's default, and
+ * `revalSecs` adds `moqt-reval`, so the relay ends what the token authorized
+ * when it expires. `expiresAt` (ms) is what moat actually minted.
  */
 export async function mintCat(
   session: MoatSession,
   room: StudioRoom,
   profile: CatProfile = 'c4m-01',
-  role: 'pubsub' | 'subscriber' = 'pubsub',
-): Promise<{ raw: string; type: number }> {
-  const r = await moatFetch<{ token: string }>('/token', {
+  role: 'pubsub' | 'subscriber' | 'publisher' = 'pubsub',
+  timing: { lifetimeSecs?: number; revalSecs?: number } = {},
+): Promise<{ raw: string; type: number; expiresAt: number }> {
+  const r = await moatFetch<{ token: string; expires_at: number }>('/token', {
     method: 'POST',
-    body: JSON.stringify({ room_id: room.id, role, relay: relayFor(profile), profile }),
+    body: JSON.stringify({
+      room_id: room.id, role, relay: relayFor(profile), profile,
+      lifetime_secs: timing.lifetimeSecs, reval_secs: timing.revalSecs,
+    }),
   }, session.sessionToken);
-  return { raw: r.token, type: CAT_TOKEN_TYPE };
+  return { raw: r.token, type: CAT_TOKEN_TYPE, expiresAt: r.expires_at * 1000 };
 }
 
 export interface SigningKey {

@@ -13,6 +13,8 @@ import {
   encodePriorGroupIdGap,
   decodePriorGroupIdGap,
 } from './group-gap.js';
+import { createCatalogPublisher } from './catalog-track.js';
+import type { MOQTSession } from '@moq-web/session';
 
 describe('GroupNumbering', () => {
   describe('EpochGroupNumbering', () => {
@@ -286,5 +288,22 @@ describe('Prior Group ID Gap extension (§10)', () => {
       expect(first.extension).toBeDefined();
       expect(second.extension).toBeUndefined();
     });
+  });
+});
+
+describe('CatalogPublisher authorization token', () => {
+  const fakeSession = () => ({ publish: vi.fn().mockResolvedValue(7n) });
+
+  it('sends its authToken on the catalog track PUBLISH', async () => {
+    const session = fakeSession();
+    const authToken = { tokenBytes: new Uint8Array([0xd2, 0x84]), tokenType: 1 };
+    await createCatalogPublisher(session as unknown as MOQTSession, ['room', 'me'], { authToken }).start();
+    expect(session.publish).toHaveBeenCalledWith(['room', 'me'], 'catalog', { deliveryMode: 'stream', authToken });
+  });
+
+  it('sends no token when none is given', async () => {
+    const session = fakeSession();
+    await createCatalogPublisher(session as unknown as MOQTSession, ['room', 'me']).start();
+    expect(session.publish).toHaveBeenCalledWith(['room', 'me'], 'catalog', { deliveryMode: 'stream', authToken: undefined });
   });
 });
