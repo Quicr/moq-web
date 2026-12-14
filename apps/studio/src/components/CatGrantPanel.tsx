@@ -68,7 +68,7 @@ export function CatGrantPanel({ cat, raw, roomNamespace, joinNamespace, relayUrl
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <section>
-        <div className="st-section-title">Access in this room</div>
+        <div className="st-section-title">What this token allows here</div>
         <div className="st-list">
           {checks.map((c) => (
             <div key={c.action} className="st-list-row">

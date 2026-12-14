@@ -492,7 +492,9 @@ lifetime* field (seconds; default 30, at least 10).
    The session keeps its SETUP token; its grants still only allow watching.
 3. moqx (`allow_request_token_override: true`) verifies each request's token and
    allows the request because that token covers PUBLISH. Others now see and hear the
-   viewer. The Access tab shows this token as *pub_token*.
+   viewer. The Access tab's *Right now* section says what moqx currently allows and
+   why, and *pub_tokens* lists each token requested with its status (Active, Refused,
+   Expired at …), taken from what the relay reported.
 4. When it expires, **moqx** ends the publishing, because the token carries
    `moqt-reval`. It resets the PUBLISH_NAMESPACE request stream with `EXPIRED_AUTH_TOKEN`
    and ends each PUBLISH, so the others get PUBLISH_DONE. Studio reacts to that reset:
