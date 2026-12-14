@@ -266,6 +266,11 @@ export function catapultValidateUrl(opts: {
   audience: string[];
   namespace: string;
   track?: string;
+  /**
+   * Shortest `moqt-reval` the relay honours, for a token that carries one;
+   * without it catapult rejects such a token, as a validator that can't revalidate must.
+   */
+  minRevalSecs?: number;
 }): string {
   const params = new URLSearchParams({ token: opts.token });
   if (opts.key) params.set('key', opts.key.publicKeyPem);
@@ -275,6 +280,7 @@ export function catapultValidateUrl(opts: {
   params.set('action', 'PUBLISH');
   params.set('namespace', opts.namespace);
   params.set('track', opts.track ?? 'video');
+  if (opts.minRevalSecs !== undefined) params.set('min_reval', String(opts.minRevalSecs));
   params.set('run', '1');
   return `${CATAPULT_URL}#validate&${params.toString()}`;
 }
