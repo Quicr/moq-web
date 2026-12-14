@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react';
 import type { CatScopeView, CatView } from '../cat-inspect';
 import { catapultValidateUrl, getSigningKey, type SigningKey } from '../moat';
 
+/** moqx's default `min_revalidation_interval_seconds`. */
+const MOQX_MIN_REVAL_SECS = 10;
+
 export interface CatGrantPanelProps {
   cat: CatView;
   /** The CAT as sent (base64url), for copying into c4m_validate. */
@@ -52,6 +55,9 @@ export function CatGrantPanel({ cat, raw, roomNamespace, joinNamespace, relayUrl
     issuer: cat.iss,
     audience: cat.aud,
     namespace: joinNamespace,
+    // A pub_token carries moqt-reval: check it as moqx does, which honours it from 10 s
+    // (min_revalidation_interval_seconds' default).
+    minRevalSecs: cat.revalSecs !== undefined ? MOQX_MIN_REVAL_SECS : undefined,
   });
   const relay = (() => { try { return new URL(relayUrl).host; } catch { return relayUrl; } })();
   const checks = [
