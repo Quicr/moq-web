@@ -7,7 +7,8 @@
  * Factory functions to create PlayoutBuffer instances with the appropriate
  * ReleasePolicy based on:
  *
- * 1. CATALOG-DRIVEN: isLive field from MSF catalog
+ * 1. CATALOG-DRIVEN: MSF catalog track fields (`createPlayoutBufferFromCatalog`,
+ *    full mapping in catalog-policy.ts) or just isLive (`createPlayoutBufferFromTrack`)
  * 2. EXPLICIT CONFIG: User specifies policy type
  * 3. ADAPTIVE (default): Observes patterns, best-effort adaptation
  *
@@ -29,6 +30,8 @@ import { PlayoutBuffer, type PlayoutBufferConfig } from './playout-buffer.js';
 import { VodReleasePolicy, type VodReleasePolicyConfig } from './vod-release-policy.js';
 import { LiveReleasePolicy, type LiveReleasePolicyConfig } from './live-release-policy.js';
 import { AdaptiveReleasePolicy, type AdaptiveReleasePolicyConfig } from './adaptive-release-policy.js';
+import { AudioReleasePolicy, type AudioReleasePolicyConfig } from './audio-release-policy.js';
+import { createPlayoutBufferFromPreset } from './catalog-policy.js';
 import {
   getExperienceProfile,
   type ExperienceProfileName,
@@ -73,7 +76,8 @@ export interface TrackPolicyInfo {
 export type PolicyConfig =
   | { type: 'vod'; config?: Partial<VodReleasePolicyConfig> }
   | { type: 'live'; config?: Partial<LiveReleasePolicyConfig> }
-  | { type: 'adaptive'; config?: Partial<AdaptiveReleasePolicyConfig> };
+  | { type: 'adaptive'; config?: Partial<AdaptiveReleasePolicyConfig> }
+  | { type: 'audio'; config?: Partial<AudioReleasePolicyConfig> };
 
 // ============================================================
 // Factory Functions
@@ -129,13 +133,17 @@ export function createPlayoutBufferFromTrack<T>(
  *
  * Use when user explicitly specifies the policy, regardless of catalog.
  *
- * @param policyType - 'vod', 'live', or 'adaptive'
+ * @param policyType - 'vod', 'live', 'adaptive' or 'audio'
  * @param policyConfig - Policy-specific configuration
  * @param bufferConfig - Buffer configuration
  */
 export function createPlayoutBuffer<T>(
-  policyType: PolicyType = 'adaptive',
-  policyConfig?: Partial<VodReleasePolicyConfig> | Partial<LiveReleasePolicyConfig> | Partial<AdaptiveReleasePolicyConfig>,
+  policyType: PolicyType | 'audio' = 'adaptive',
+  policyConfig?:
+    | Partial<VodReleasePolicyConfig>
+    | Partial<LiveReleasePolicyConfig>
+    | Partial<AdaptiveReleasePolicyConfig>
+    | Partial<AudioReleasePolicyConfig>,
   bufferConfig?: Partial<PlayoutBufferConfig>
 ): PlayoutBuffer<T> {
   switch (policyType) {
@@ -144,6 +152,11 @@ export function createPlayoutBuffer<T>(
     case 'live':
       return new PlayoutBuffer<T>(
         new LiveReleasePolicy<T>(policyConfig as Partial<LiveReleasePolicyConfig>),
+        bufferConfig
+      );
+    case 'audio':
+      return new PlayoutBuffer<T>(
+        new AudioReleasePolicy<T>(policyConfig as Partial<AudioReleasePolicyConfig>),
         bufferConfig
       );
     case 'adaptive':
@@ -277,5 +290,36 @@ export const POLICY_PRESETS = {
    * Unknown content - adaptive detection
    */
   unknown: <T>() => createAdaptivePlayoutBuffer<T>(),
+
+  /**
+   * Audio call - media-clock audio policy, adaptive jitter 20–200 ms,
+   * concealment events, 150 ms latency ceiling (Kairos preset)
+   */
+  audioCall: <T>() => createPlayoutBufferFromPreset<T>('audio-call'),
 } as const;
+
+// Catalog-driven construction and Kairos presets
+export {
+  createPlayoutBufferFromCatalog,
+  createPlayoutBufferFromPreset,
+  makeReleasePolicy,
+  selectPolicy,
+  profileForLatency,
+  layerHintsFor,
+  sanitizeCatalogTrack,
+  liveConfigFromCatalog,
+  vodConfigFromCatalog,
+  audioConfigFromCatalog,
+  adaptiveConfigFromCatalog,
+  bufferConfigFromCatalog,
+  presetTrackInfo,
+} from './catalog-policy.js';
+export type {
+  CatalogTrackInfo,
+  CatalogLiveConfig,
+  CatalogBufferOptions,
+  TrackMediaKind,
+  PolicyKind,
+  PlayoutPreset,
+} from './catalog-policy.js';
 

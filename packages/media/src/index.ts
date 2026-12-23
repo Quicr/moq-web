@@ -100,7 +100,7 @@ export type {
 
 // Timing helpers used internally by release policies (exported for advanced tuning)
 export { TimingEstimator } from './pipeline/timing-estimator.js';
-export { MonotonicTickProvider, WallClockTickProvider } from './pipeline/tick-provider.js';
+export { MonotonicTickProvider, WallClockTickProvider, MockTickProvider } from './pipeline/tick-provider.js';
 export type { TickProvider, TickProviderConfig } from './pipeline/tick-provider.js';
 export type { TimingEstimatorConfig } from './pipeline/timing-estimator.js';
 export {
@@ -117,35 +117,99 @@ export type {
 
 // PlayoutBuffer - New architecture for frame buffering
 // Separates storage (PlayoutBuffer) from release logic (ReleasePolicy)
-export { PlayoutBuffer, DEFAULT_BUFFER_CONFIG } from './pipeline/playout-buffer.js';
+export {
+  PlayoutBuffer,
+  DEFAULT_BUFFER_CONFIG,
+  MAX_OBJECT_ID,
+  MAX_LOC_TIMESTAMP,
+  MAX_MEDIA_TIME_US,
+  MAX_ARRIVAL_AGE_MS,
+  DEFAULT_LOC_TIMESCALE,
+  normalizeToMicros,
+  isTerminalStatus,
+  repairRate,
+} from './pipeline/playout-buffer.js';
 export type {
   FrameEntry,
+  FrameSource,
   GroupState,
   GroupStatus,
+  CompletionReason,
   FrameInput,
   PlayoutBufferStats,
+  PlayoutStats,
   PlayoutBufferConfig,
 } from './pipeline/playout-buffer.js';
+
+// Structured playout events and buffer health
+export { PLAYOUT_EVENT_KINDS, DROP_REASONS, makePlayoutEvent } from './pipeline/playout-events.js';
+export type {
+  PlayoutEvent,
+  PlayoutEventKind,
+  PlayoutEventSink,
+  DropReason,
+  BufferHealth,
+} from './pipeline/playout-events.js';
+
+// Adaptive jitter estimation
+export {
+  JitterEstimator,
+  DEFAULT_JITTER_ESTIMATOR_CONFIG,
+  sanitizeJitterEstimatorConfig,
+  validateJitterEstimatorConfig,
+} from './pipeline/jitter-estimator.js';
+export type { JitterEstimatorConfig } from './pipeline/jitter-estimator.js';
+
+// Delivery-rate monitoring (ABR feedback)
+export { DeliveryMonitor, DEFAULT_DELIVERY_MONITOR_CONFIG } from './pipeline/delivery-monitor.js';
+export type {
+  DeliveryMonitorConfig,
+  DeliveryState,
+  DeliveryTransition,
+  AbrFeedback,
+} from './pipeline/delivery-monitor.js';
 
 // Release Policies - Control when frames are released from buffer
 export { BaseReleasePolicy } from './pipeline/release-policy.js';
 export type { ReleasePolicy, ReleasePolicyStats } from './pipeline/release-policy.js';
 
 // VOD Release Policy - Sequential playback, no skipping
-export { VodReleasePolicy, DEFAULT_VOD_POLICY_CONFIG } from './pipeline/vod-release-policy.js';
-export type { VodReleasePolicyConfig } from './pipeline/vod-release-policy.js';
+export { VodReleasePolicy, DEFAULT_VOD_POLICY_CONFIG, sanitizeVodConfig } from './pipeline/vod-release-policy.js';
+export type { VodReleasePolicyConfig, VodPolicyStats, VodPolicyPhase, GapSkipMode } from './pipeline/vod-release-policy.js';
 
 // Live Release Policy - Deadline-based with jitter buffer (replaces GroupArbiter)
-export { LiveReleasePolicy, DEFAULT_LIVE_POLICY_CONFIG } from './pipeline/live-release-policy.js';
-export type { LiveReleasePolicyConfig, LivePolicyStats } from './pipeline/live-release-policy.js';
+export {
+  LiveReleasePolicy,
+  DEFAULT_LIVE_POLICY_CONFIG,
+  LATENCY_PROFILES,
+  liveConfigFromProfile,
+  sanitizeLiveConfig,
+} from './pipeline/live-release-policy.js';
+export type { LiveReleasePolicyConfig, LivePolicyStats, LatencyProfile } from './pipeline/live-release-policy.js';
+
+// Audio Release Policy - Media-clock scheduling with concealment events
+export { AudioReleasePolicy, DEFAULT_AUDIO_POLICY_CONFIG, sanitizeAudioConfig } from './pipeline/audio-release-policy.js';
+export type { AudioReleasePolicyConfig, AudioPolicyStats } from './pipeline/audio-release-policy.js';
 
 // Adaptive Release Policy - Self-tuning for unknown content
 export { AdaptiveReleasePolicy, DEFAULT_ADAPTIVE_POLICY_CONFIG } from './pipeline/adaptive-release-policy.js';
-export type { AdaptiveReleasePolicyConfig, AdaptivePolicyStats } from './pipeline/adaptive-release-policy.js';
+export type { AdaptiveReleasePolicyConfig, AdaptivePolicyStats, DetectedMode } from './pipeline/adaptive-release-policy.js';
 
 // Shared Playback Clock - A/V sync for tracks with same renderGroup
-export { SharedPlaybackClock, PlaybackClockRegistry } from './pipeline/shared-playback-clock.js';
-export type { SharedPlaybackClockConfig, ClockDecision, ClockCheckResult } from './pipeline/shared-playback-clock.js';
+export {
+  SharedPlaybackClock,
+  PlaybackClockRegistry,
+  PlaybackClockBinding,
+  MasterView,
+  SlaveView,
+} from './pipeline/shared-playback-clock.js';
+export type {
+  SharedPlaybackClockConfig,
+  ClockDecision,
+  ClockCheckResult,
+  ClockRole,
+  SyncDropAction,
+} from './pipeline/shared-playback-clock.js';
 
 // Presentation Reorder Buffer - Sorts decoded frames by PTS for B-frame support
 export { PresentationReorderBuffer } from './pipeline/presentation-reorder-buffer.js';
@@ -161,8 +225,31 @@ export {
   createLivePlayoutBuffer,
   createAdaptivePlayoutBuffer,
   POLICY_PRESETS,
+  createPlayoutBufferFromCatalog,
+  createPlayoutBufferFromPreset,
+  makeReleasePolicy,
+  selectPolicy,
+  profileForLatency,
+  layerHintsFor,
+  sanitizeCatalogTrack,
+  liveConfigFromCatalog,
+  vodConfigFromCatalog,
+  audioConfigFromCatalog,
+  adaptiveConfigFromCatalog,
+  bufferConfigFromCatalog,
+  presetTrackInfo,
 } from './pipeline/playout-buffer-factory.js';
-export type { TrackPolicyInfo, PolicyType, PolicyConfig } from './pipeline/playout-buffer-factory.js';
+export type {
+  TrackPolicyInfo,
+  PolicyType,
+  PolicyConfig,
+  CatalogTrackInfo,
+  CatalogLiveConfig,
+  CatalogBufferOptions,
+  TrackMediaKind,
+  PolicyKind,
+  PlayoutPreset,
+} from './pipeline/playout-buffer-factory.js';
 
 // Backpressure control
 export { BackpressureController } from './pipeline/backpressure.js';
