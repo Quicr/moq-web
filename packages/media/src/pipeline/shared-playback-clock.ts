@@ -155,6 +155,36 @@ export class SharedPlaybackClock {
   }
 
   /**
+   * Allocation-free variant of `canRelease` for release hot paths
+   */
+  decide(ptsMs: number): ClockDecision {
+    if (!this.initialized) {
+      return 'release';
+    }
+    const deltaMs = ptsMs - this.masterTimeMs;
+    if (deltaMs < -this.config.maxBehindMs) return 'drop';
+    if (deltaMs > this.config.maxAheadMs) return 'hold';
+    return 'release';
+  }
+
+  /**
+   * Role-bound view exposing only the master-side API
+   *
+   * Hand it to the track that drives the clock, so a slave cannot
+   * accidentally advance it.
+   */
+  asMaster(): MasterView {
+    return new MasterView(this);
+  }
+
+  /**
+   * Role-bound view exposing only the slave-side API
+   */
+  asSlave(): SlaveView {
+    return new SlaveView(this);
+  }
+
+  /**
    * Get current master time
    */
   getMasterTime(): number {
@@ -238,6 +268,19 @@ export class PlaybackClockRegistry {
     return this.clocks.has(renderGroup);
   }
 
+  /** Number of clocks in the registry */
+  get size(): number {
+    return this.clocks.size;
+  }
+
+  /**
+   * Get or create the clock for a renderGroup and return `{ clock, master, slave }`
+   */
+  bindRoles(renderGroup: number): { clock: SharedPlaybackClock; master: MasterView; slave: SlaveView } {
+    const clock = this.getOrCreate(renderGroup);
+    return { clock, master: clock.asMaster(), slave: clock.asSlave() };
+  }
+
   /**
    * Reset all clocks
    */
@@ -252,5 +295,115 @@ export class PlaybackClockRegistry {
    */
   clear(): void {
     this.clocks.clear();
+  }
+}
+
+/**
+ * Master-side view over a SharedPlaybackClock
+ *
+ * `advance(pts)` is called by the master track when it releases a frame.
+ */
+export class MasterView {
+  constructor(private readonly clock: SharedPlaybackClock) {}
+
+  /** Called by the master track when it releases a frame (PTS in ms) */
+  advance(ptsMs: number): void {
+    this.clock.updateMasterTime(ptsMs);
+  }
+
+  masterTime(): number {
+    return this.clock.getMasterTime();
+  }
+}
+
+/**
+ * Slave-side view over a SharedPlaybackClock
+ */
+export class SlaveView {
+  constructor(private readonly clock: SharedPlaybackClock) {}
+
+  /** Full `{ decision, deltaMs }` query */
+  query(ptsMs: number): ClockCheckResult {
+    return this.clock.canRelease(ptsMs);
+  }
+
+  /** Allocation-free decision */
+  decide(ptsMs: number): ClockDecision {
+    return this.clock.decide(ptsMs);
+  }
+
+  /** True iff the decision is `release` */
+  shouldRelease(ptsMs: number): boolean {
+    return this.clock.decide(ptsMs) === 'release';
+  }
+
+  masterTime(): number {
+    return this.clock.getMasterTime();
+  }
+}
+
+/**
+ * Role a policy plays against a SharedPlaybackClock
+ */
+export type ClockRole = 'none' | 'master' | 'slave';
+
+/**
+ * What a slave does with a frame the clock says to drop
+ *
+ * - `decode-only` (video default): the frame still reaches the decoder,
+ *   so the reference chain survives, but `shouldRender` is false.
+ * - `discard` (audio): an audio frame has no dependents and a late one
+ *   is worthless.
+ */
+export type SyncDropAction = 'decode-only' | 'discard';
+
+/**
+ * Binding between a release policy and a playback clock
+ *
+ * Built from the role-bound views so a policy can only perform the
+ * operation its role allows. Clock times are media milliseconds on the
+ * publisher's LOC timeline, so tracks in one render group must share a
+ * timestamp origin (LOC capture timestamps do).
+ *
+ * @example
+ * ```typescript
+ * const roles = registry.bindRoles(track.renderGroup);
+ * videoBuffer.attachClock(PlaybackClockBinding.master(roles.master));
+ * audioBuffer.attachClock(PlaybackClockBinding.slave(roles.slave, 'discard'));
+ * ```
+ */
+export class PlaybackClockBinding {
+  private constructor(
+    readonly role: ClockRole,
+    readonly dropAction: SyncDropAction,
+    private readonly masterView: MasterView | null,
+    private readonly slaveView: SlaveView | null,
+  ) {}
+
+  /** The detached binding (no synchronization) */
+  static none(): PlaybackClockBinding {
+    return new PlaybackClockBinding('none', 'decode-only', null, null);
+  }
+
+  static master(view: MasterView): PlaybackClockBinding {
+    return new PlaybackClockBinding('master', 'decode-only', view, null);
+  }
+
+  static slave(view: SlaveView, onDrop: SyncDropAction = 'decode-only'): PlaybackClockBinding {
+    return new PlaybackClockBinding('slave', onDrop, null, view);
+  }
+
+  get active(): boolean {
+    return this.role !== 'none';
+  }
+
+  /** Master hook: a frame with this media time (µs) was released */
+  onReleased(mediaTimeUs: number): void {
+    this.masterView?.advance(Math.trunc(mediaTimeUs / 1000));
+  }
+
+  /** Slave hook: may a frame with this media time (µs) be released? `release` for non-slaves */
+  check(mediaTimeUs: number): ClockDecision {
+    return this.slaveView ? this.slaveView.decide(Math.trunc(mediaTimeUs / 1000)) : 'release';
   }
 }

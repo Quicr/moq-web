@@ -212,3 +212,78 @@ export class WallClockTickProvider implements TickProvider {
     this.startTime = performance.now();
   }
 }
+
+/**
+ * Deterministic tick provider for tests and trace replay
+ *
+ * `now()` returns a manually controlled clock (ms). `tick()` increments
+ * the counter by one; `advanceBy(ms)` moves the clock and adds the
+ * equivalent ticks, exactly like Kairos' `MockTickProvider`.
+ */
+export class MockTickProvider implements TickProvider {
+  private _currentTick = 0;
+  private _ticksPerMs: number;
+  private _now: number;
+
+  constructor(startMs = 0, ticksPerMs = 1) {
+    this._now = startMs;
+    this._ticksPerMs = ticksPerMs;
+  }
+
+  get currentTick(): number {
+    return this._currentTick;
+  }
+
+  get ticksPerMs(): number {
+    return this._ticksPerMs;
+  }
+
+  tick(): void {
+    this._currentTick++;
+  }
+
+  tickBy(count: number): void {
+    this._currentTick += count;
+  }
+
+  ticksToMs(ticks: number): number {
+    return this._ticksPerMs > 0 ? ticks / this._ticksPerMs : 0;
+  }
+
+  msToTicks(ms: number): number {
+    return Math.floor(ms * this._ticksPerMs + 0.5);
+  }
+
+  now(): number {
+    return this._now;
+  }
+
+  sync(): void {
+    // No-op for the mock
+  }
+
+  reset(): void {
+    this._currentTick = 0;
+  }
+
+  /** Set the tick counter directly */
+  setTick(tick: number): void {
+    this._currentTick = tick;
+  }
+
+  /** Set the ticks-per-ms ratio */
+  setTicksPerMs(ratio: number): void {
+    this._ticksPerMs = ratio;
+  }
+
+  /** Set the mock wall clock (ms) */
+  setNow(ms: number): void {
+    this._now = ms;
+  }
+
+  /** Advance the mock wall clock by `ms` and the tick counter by the equivalent ticks */
+  advanceBy(ms: number): void {
+    this._now += ms;
+    this._currentTick += this.msToTicks(ms);
+  }
+}
