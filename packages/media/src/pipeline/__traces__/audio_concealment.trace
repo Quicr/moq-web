@@ -1,0 +1,11 @@
+# Audio plays on the media clock; the missing 40 ms frame is concealed when due.
+policy audio
+config jitterDelay=40 frameUs=20000
+t 0   add g=0 o=0 ts=0
+t 0   add g=0 o=1 ts=20
+t 0   add g=0 o=3 ts=60
+t 40  pull expect=0:0
+t 60  pull expect=0:1
+t 80  pull expect=-
+t 100 pull expect=0:3
+t 100 expect-events ObjectsMissing:Concealed=1

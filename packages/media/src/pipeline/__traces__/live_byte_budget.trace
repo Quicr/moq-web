@@ -1,0 +1,8 @@
+# maxBufferedBytes refuses frames that would exceed the budget.
+policy live
+config profile=Interactive maxBytes=100
+t 0   add g=0 o=0 key bytes=60
+t 0   add g=0 o=1 bytes=60 accepted=0
+t 0   add g=0 o=2 bytes=40
+t 0   expect-events FrameDropped:ByteBudget=1
+t 0   expect-stat droppedByteBudget=1

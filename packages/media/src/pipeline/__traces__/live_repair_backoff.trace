@@ -1,0 +1,29 @@
+# A repaired frame fills a gap and makes a burst of frames contiguous at
+# once. Within repairBackoff that transient burst plays out normally
+# instead of being flushed by catch-up; a backlog of twice the threshold
+# still triggers catch-up, and after the window normal behavior returns.
+policy live
+config profile=Interactive maxLatency=5000 catchUpThreshold=4 repairBackoff=200
+t 0   add g=0 o=0 key
+t 40  pull expect=0:0
+t 40  add g=0 o=2
+t 40  add g=0 o=3
+t 40  add g=0 o=4
+t 45  add g=0 o=1 repair
+t 90  pull max=2 expect=0:1,0:2
+t 90  expect-stat catchUpEvents=0 framesRepaired=1 repairedFramesReleased=1
+t 100 add g=0 o=5
+t 100 add g=0 o=6
+t 100 add g=0 o=7
+t 100 add g=0 o=8
+t 100 add g=0 o=9
+t 100 add g=0 o=10
+t 100 add g=0 o=11
+t 140 pull expect=0:3~,0:4~,0:5~,0:6~,0:7~,0:8~,0:9~,0:10~,0:11
+t 140 expect-stat catchUpEvents=1
+t 300 add g=0 o=12
+t 300 add g=0 o=13
+t 300 add g=0 o=14
+t 300 add g=0 o=15
+t 340 pull expect=0:12~,0:13~,0:14~,0:15
+t 340 expect-stat catchUpEvents=2

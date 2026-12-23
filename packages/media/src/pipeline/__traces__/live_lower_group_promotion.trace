@@ -1,0 +1,9 @@
+# Parallel QUIC streams: group 0 lands after group 1 and must play first.
+policy live
+config profile=Interactive
+t 0   add g=1 o=0 key
+t 5   add g=0 o=0 key
+t 5   add g=0 o=1
+t 35  pull expect=0:0,0:1
+t 35  expect-active g=1
+t 35  pull expect=1:0

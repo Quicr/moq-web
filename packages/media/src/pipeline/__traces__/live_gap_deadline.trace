@@ -1,0 +1,8 @@
+# Near the deadline, missing objects 2-3 are skipped and reported as one range.
+policy live
+config profile=Interactive
+t 0   add g=0 o=0 key
+t 0   add g=0 o=1
+t 0   add g=0 o=4
+t 50  pull expect=0:0,0:1,0:4
+t 50  expect-events ObjectsMissing:DeadlinePressure=1

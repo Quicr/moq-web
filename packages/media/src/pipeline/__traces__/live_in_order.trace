@@ -1,0 +1,9 @@
+# Frames are held for the jitter delay, then released in object order.
+policy live
+config profile=Interactive
+t 0   add g=0 o=0 key
+t 0   add g=0 o=1
+t 0   add g=0 o=2
+t 20  pull expect=-
+t 30  pull expect=0:0,0:1,0:2
+t 30  expect-stat framesOutput=3

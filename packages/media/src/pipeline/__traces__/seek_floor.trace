@@ -1,0 +1,12 @@
+# seekTo discards older groups and refuses their in-flight frames.
+policy live
+config profile=LowLatencyLive
+t 0   add g=0 o=0 key
+t 0   add g=1 o=0 key
+t 0   add g=2 o=0 key
+t 0   add g=2 o=1
+t 10  seek g=2
+t 10  add g=1 o=1 accepted=0
+t 60  pull expect=2:0,2:1
+t 60  expect-events Seeked=1 FrameDropped:Seek=1
+t 60  expect-stat seeks=1

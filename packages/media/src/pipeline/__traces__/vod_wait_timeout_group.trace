@@ -1,0 +1,12 @@
+# DVR: object 2 was evicted. After maxWait the rest of group 0 is abandoned
+# and playback resumes at group 1's keyframe in the same call.
+policy vod
+config minBuffer=1 pacing=0 maxWait=100
+t 0   add g=0 o=0 key
+t 0   add g=0 o=1
+t 0   add g=0 o=3
+t 0   add g=1 o=0 key
+t 0   pull expect=0:0,0:1
+t 99  pull expect=-
+t 100 pull expect=1:0
+t 100 expect-events GroupDropped:WaitTimeout=1 Underrun=1 Resumed=1

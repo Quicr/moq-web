@@ -1,0 +1,11 @@
+# With endGroup known, running out of content is EndOfTrack, not an underrun.
+policy vod
+config minBuffer=1 pacing=0 endGroup=1
+t 0   add g=0 o=0 key
+t 0   eog g=0
+t 0   add g=1 o=0 key
+t 0   eog g=1
+t 1   pull expect=0:0
+t 2   pull expect=1:0
+t 3   pull expect=-
+t 3   expect-events EndOfTrack=1 Underrun=0

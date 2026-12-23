@@ -1,0 +1,10 @@
+# The relay reports group 1 unavailable; playback moves from 0 straight to 2.
+policy live
+config profile=Interactive
+t 0   add g=0 o=0 key
+t 30  pull expect=0:0
+t 31  skip g=1
+t 31  add g=2 o=0 key
+t 61  pull expect=-
+t 61  pull expect=2:0
+t 61  expect-events GroupDropped:TransportUnavailable=1

@@ -1,0 +1,12 @@
+# Skip-to-latest fires from a fresh state once skipGraceFrames of the newer
+# keyframe group have arrived (regression: the first candidate used to be
+# compared against the UINT64_MAX sentinel and never accepted).
+policy live
+config profile=Interactive skipToLatest=1 skipGraceFrames=3
+t 0   add g=0 o=0 key
+t 40  pull expect=0:0
+t 40  add g=1 o=0 key
+t 40  add g=1 o=1
+t 40  add g=1 o=2
+t 80  pull expect=1:0,1:1,1:2
+t 80  expect-events GroupDropped:SkipToLatest=1
