@@ -68,9 +68,9 @@ export interface VodReleasePolicyConfig {
    * Complete-GOP mode (default: false)
    *
    * When true, a group is not started until it is known complete
-   * (END_OF_GROUP or a later group has started arriving), and a drained
-   * group is only finished on END_OF_GROUP or once a later group exists.
-   * When false, a drained group finishes immediately.
+   * (END_OF_GROUP or a later group has started arriving). Either way a
+   * drained group is only finished on END_OF_GROUP or once a later group
+   * exists.
    */
   waitForCompleteGop: boolean;
 
@@ -378,8 +378,8 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
     this.clearWait();
     this.nextExpectedGroup = -1;
     this.initialized = false;
-    this.phase = 'buffering';
-    this.paused = false;
+    this.phase = this.paused ? 'paused' : 'buffering';
+    this.phaseBeforePause = 'buffering';
     this.lastFrameReleaseTime = 0;
     this.fpsWindowStart = 0;
     this.fpsWindowFrames = 0;
@@ -614,7 +614,10 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
     if (group.frames.size > 0 || group.outputObjectId < 0) {
       return;
     }
-    if (group.endOfGroupReceived || !this.config.waitForCompleteGop || this.hasLaterGroup(group.groupId)) {
+    // Finished on END_OF_GROUP or once a later group has started arriving;
+    // finishing on a momentary drain would refuse the group's remaining
+    // objects (LateArrival) whenever they arrive slower than they are pulled.
+    if (group.endOfGroupReceived || this.hasLaterGroup(group.groupId)) {
       this.completeAndPromote(group);
     }
   }

@@ -847,6 +847,9 @@ function pollChannel(channel: DecodeChannel): { videoFrames: number; audioFrames
 
   if (channel.videoPlayoutBuffer && channel.videoDecoder) {
     channel.videoPlayoutBuffer.tick();
+    // Frames waiting in the decoder are latency too: the live policy counts
+    // them toward its catch-up threshold.
+    channel.videoPlayoutBuffer.reportDownstreamQueue(channel.videoDecoder.decodeQueueSize);
 
     // Capture the active group ID BEFORE calling getReadyFrames() because
     // getReadyFrames() may switch to a new group after outputting all frames
