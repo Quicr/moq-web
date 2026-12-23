@@ -2,71 +2,109 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 /**
- * @fileoverview VodReleasePolicy - Sequential playback for VOD content
+ * @fileoverview VodReleasePolicy - Sequential playback for VOD / DVR content
  *
  * VOD (Video On Demand) content requires different handling than live:
  *
- * - No time pressure: wait indefinitely for missing frames
- * - Sequential output: frames must be in order, no skipping
- * - Complete GOPs: prefer outputting complete GOPs before switching
- * - No jitter buffer: frames are released as soon as sequence is complete
+ * - No time pressure: wait for missing frames (indefinitely for pure VOD;
+ *   up to `maxWaitTimeMs` for DVR over a relay cache that may have evicted
+ *   objects, after which the object or the rest of its group is abandoned
+ *   according to `gapSkipMode`)
+ * - Sequential output: frames in (groupId, objectId) order, groups strictly
+ *   in sequence (groupId + 1), starting from the first keyframe seen
+ * - Pre-buffering (`minBufferFrames`) and opt-in rebuffering on underrun
+ *   (`rebufferThreshold`)
+ * - Complete-GOP gating (opt-in, `waitForCompleteGop`)
+ * - Framerate pacing
+ * - End of track: with `endGroupId` known (catalog `totalGroups - 1`) the
+ *   policy reports EndOfTrack instead of an underrun when content runs out
+ * - Underrun / Resumed / EndOfTrack / WaitTimeout events
+ * - Pause / resume, seek, and playback-clock binding (master or slave)
  *
  * Per MSF spec: "If isLive is FALSE, [latency thresholds] MUST be ignored."
  *
- * This policy is used when catalog.track.isLive === false.
+ * DVR features mirror Kairos `vod_release_policy.hpp`.
  */
 
 import { BaseReleasePolicy, type ReleasePolicyStats } from './release-policy.js';
-import type { FrameEntry, GroupState } from './playout-buffer.js';
-import type { SharedPlaybackClock } from './shared-playback-clock.js';
+import { isTerminalStatus, type FrameEntry, type GroupState, type PlayoutBuffer } from './playout-buffer.js';
+import { PlaybackClockBinding, type SharedPlaybackClock } from './shared-playback-clock.js';
+import type { TickProvider } from './tick-provider.js';
+import { makePlayoutEvent } from './playout-events.js';
+
+/**
+ * What to abandon when a VOD wait times out
+ *
+ * - `group` (default): skip the rest of the group and resume at the next
+ *   keyframe group. Always decodable.
+ * - `object`: skip only the missing object. Lower content loss, but the
+ *   decoder may show artifacts until the next keyframe unless the stream is
+ *   intra-only (audio, all-I video).
+ */
+export type GapSkipMode = 'group' | 'object';
+
+/**
+ * Playback state machine phase
+ */
+export type VodPolicyPhase = 'buffering' | 'playing' | 'paused' | 'ended';
 
 /**
  * VOD policy configuration
  */
 export interface VodReleasePolicyConfig {
   /**
-   * Minimum frames to buffer before starting output (default: 30, ~1 GOP)
-   * Set higher for smoother start (e.g., buffer first GOP)
+   * Minimum frames to buffer before starting output (default: 5)
    */
   minBufferFrames: number;
 
   /**
-   * Rebuffer threshold - if buffer drops below this during playback,
-   * pause until minBufferFrames is reached again (default: 5)
-   * Set to 0 to disable rebuffering
+   * Re-enter pre-buffering when an underrun leaves this many or fewer frames
+   * buffered (0 = never rebuffer, default). Trades one longer pause for
+   * repeated micro-stalls.
    */
   rebufferThreshold: number;
 
   /**
-   * Whether to wait for complete GOP before switching groups (default: true)
-   * If true, won't switch to next group until current GOP is complete or END_OF_GROUP received
+   * Complete-GOP mode (default: false)
+   *
+   * When true, a group is not started until it is known complete
+   * (END_OF_GROUP or a later group has started arriving), and a drained
+   * group is only finished on END_OF_GROUP or once a later group exists.
+   * When false, a drained group finishes immediately.
    */
   waitForCompleteGop: boolean;
 
   /**
-   * Maximum time to wait for a missing frame before giving up (ms)
-   * Default: Infinity (wait forever - pure VOD behavior)
-   * Set to finite value for DVR-like behavior where content may be unavailable
+   * Longest wait for a missing object (or missing next group) before
+   * abandoning it, in ms. Default: Infinity (pure VOD). Set it for DVR /
+   * time-shift over a relay cache.
    */
   maxWaitTimeMs: number;
 
+  /** What a wait timeout abandons (default: 'group') */
+  gapSkipMode: GapSkipMode;
+
   /**
-   * Target framerate for pacing (frames per second)
-   * Frames are released at this rate regardless of arrival speed
-   * Default: 30
+   * Last group of a bounded track (catalog `totalGroups - 1`); enables
+   * EndOfTrack. Groups are assumed numbered from 0.
+   */
+  endGroupId?: number;
+
+  /**
+   * Target framerate for pacing (frames per second, default 30)
    */
   targetFramerate: number;
 
   /**
-   * Enable frame pacing (default: true for VOD)
-   * When true, frames are released at targetFramerate pace
-   * When false, frames are released as soon as available
+   * Enable frame pacing (default: true): at most one frame per poll, no
+   * faster than targetFramerate. When false, frames are released as soon
+   * as available.
    */
   enablePacing: boolean;
 
   /**
-   * Whether this policy is the master (drives the clock) or slave (follows the clock)
-   * Default: true (master) - set to false for audio tracks that should follow video
+   * Legacy `setSyncClock` role: master drives the clock, slave follows it
+   * (default true). Prefer `attachClock(PlaybackClockBinding...)`.
    */
   isMaster: boolean;
 
@@ -82,6 +120,7 @@ export const DEFAULT_VOD_POLICY_CONFIG: VodReleasePolicyConfig = {
   rebufferThreshold: 0, // Disabled - let frames play as they arrive, no rebuffering pauses
   waitForCompleteGop: false, // Don't wait for complete GOP - stream frames as they arrive
   maxWaitTimeMs: Infinity,
+  gapSkipMode: 'group',
   targetFramerate: 30,
   enablePacing: true,
   isMaster: true, // Default to master (video); set false for slave (audio)
@@ -89,13 +128,32 @@ export const DEFAULT_VOD_POLICY_CONFIG: VodReleasePolicyConfig = {
 };
 
 /**
+ * Clamp a VOD config into range (pacing divides by the frame interval)
+ */
+export function sanitizeVodConfig(partial: Partial<VodReleasePolicyConfig> = {}): VodReleasePolicyConfig {
+  const c = { ...DEFAULT_VOD_POLICY_CONFIG, ...partial };
+  const fps = c.targetFramerate;
+  return {
+    ...c,
+    minBufferFrames: c.minBufferFrames >= 0 ? Math.floor(c.minBufferFrames) : DEFAULT_VOD_POLICY_CONFIG.minBufferFrames,
+    rebufferThreshold: c.rebufferThreshold > 0 ? Math.floor(c.rebufferThreshold) : 0,
+    maxWaitTimeMs: c.maxWaitTimeMs >= 0 ? c.maxWaitTimeMs : Infinity,
+    gapSkipMode: c.gapSkipMode === 'object' ? 'object' : 'group',
+    endGroupId: c.endGroupId !== undefined && Number.isSafeInteger(c.endGroupId) && c.endGroupId >= 0
+      ? c.endGroupId
+      : undefined,
+    targetFramerate: fps >= 1 && fps <= 1000 ? fps : 30,
+  };
+}
+
+/**
  * VOD Release Policy Statistics
  */
-interface VodPolicyStats extends ReleasePolicyStats {
-  /** Groups completed naturally (END_OF_GROUP or next keyframe) */
+export interface VodPolicyStats extends ReleasePolicyStats {
+  /** Groups completed naturally (END_OF_GROUP, drain, or next group) */
   groupsCompletedNaturally: number;
 
-  /** Times we waited for missing frames */
+  /** Times the cursor started waiting for a missing frame */
   waitedForFrames: number;
 
   /** Frames output total */
@@ -109,30 +167,31 @@ interface VodPolicyStats extends ReleasePolicyStats {
 
   /** Frames dropped due to being behind sync clock */
   framesDroppedSync: number;
+
+  /** Waits abandoned after maxWaitTimeMs */
+  waitTimeouts: number;
+
+  /** Underruns that re-entered pre-buffering */
+  rebuffers: number;
+
+  /** Current phase */
+  phase: VodPolicyPhase;
 }
 
 /**
  * VodReleasePolicy - Sequential frame release for VOD content
  *
- * Key behaviors:
- * - Outputs frames strictly in order (groupId, objectId)
- * - Never skips frames due to time pressure
- * - Waits for missing frames indefinitely
- * - Switches groups only when current is complete
- *
  * @example
  * ```typescript
- * const policy = new VodReleasePolicy();
+ * const policy = new VodReleasePolicy({ maxWaitTimeMs: 2000, endGroupId: 99 });
  * const buffer = new PlayoutBuffer(policy);
  *
- * // Frames can arrive out of order (parallel QUIC streams)
  * buffer.addFrame({ groupId: 5, objectId: 3, ... });
  * buffer.addFrame({ groupId: 5, objectId: 0, ... }); // keyframe
  * buffer.addFrame({ groupId: 5, objectId: 1, ... });
  *
- * // Policy outputs in order: 0, 1, then waits for 2
+ * // Outputs in order: 0, 1, then waits for 2 (up to 2 s)
  * const ready = buffer.getReadyFrames();
- * // ready = [frame0, frame1] - stops at gap (missing frame 2)
  * ```
  */
 export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
@@ -140,501 +199,494 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
 
   private config: VodReleasePolicyConfig;
   private stats: VodPolicyStats;
-  private waitStartTime: Map<string, number> = new Map(); // "groupId:objectId" -> wait start time
-  // Track the next expected group for strict sequential ordering (VOD must be sequential)
-  // Starts at -1 to indicate "not yet initialized" - will be set to first keyframe group received
+  private ticks!: TickProvider;
+  private phase: VodPolicyPhase = 'buffering';
+  private phaseBeforePause: VodPolicyPhase = 'buffering';
+
+  // Strict sequential ordering: the next group to play. -1 until the first
+  // keyframe is seen (handles mid-stream starts, DVR, late join).
   private nextExpectedGroup = -1;
   private initialized = false;
 
   // Frame pacing
-  private frameDurationMs = 33.33; // Default 30fps = 33.33ms per frame
+  private frameDurationMs: number;
   private lastFrameReleaseTime = 0;
 
   // FPS tracking for diagnostics
   private fpsWindowStart = 0;
   private fpsWindowFrames = 0;
 
-  // Rebuffering state - pause output when buffer runs low
-  private isRebuffering = false;
-  private playbackStarted = false;
-  private lastRebufferLog = 0;
+  // Wait-timeout bookkeeping: the (group, object) the cursor is blocked on
+  // (object -1 = the group itself is missing) and when the block started.
+  private waitGroupId = -1;
+  private waitObjectId = -1;
+  private waitStart = 0;
 
-  // A/V sync clock (optional - for tracks with renderGroup)
-  private syncClock: SharedPlaybackClock | null = null;
+  // A/V sync
+  private clock = PlaybackClockBinding.none();
+  private legacySyncClock: SharedPlaybackClock | null = null;
+  private syncHeld = false;
 
   constructor(config: Partial<VodReleasePolicyConfig> = {}) {
     super();
-    this.config = { ...DEFAULT_VOD_POLICY_CONFIG, ...config };
-
-    // NOTE: rebufferThreshold defaults to 0 (disabled)
-    // When using VOD fetch strategies (SBR, ABR), the fetch controller manages buffer levels
-    // and rebuffering in VodReleasePolicy would cause duplicate pauses and timestamp jumps.
-    // Only enable rebufferThreshold if explicitly set in config.
-
-    // Enable debug by default for VOD to trace issues
+    this.config = sanitizeVodConfig(config);
     this.debug = this.config.debug ?? false;
     this.stats = this.createInitialStats();
-    // Calculate frame duration from framerate
     this.frameDurationMs = 1000 / this.config.targetFramerate;
-    console.log('[VodReleasePolicy] Created with config:', this.config, 'frameDurationMs:', this.frameDurationMs);
+    this.log('Created', { config: this.config, frameDurationMs: this.frameDurationMs });
+  }
+
+  initialize(buffer: PlayoutBuffer<T>): void {
+    super.initialize(buffer);
+    this.ticks = buffer.getTickProvider();
   }
 
   /**
-   * Set the shared playback clock for A/V sync
+   * Set the shared playback clock for A/V sync (legacy API)
    *
-   * When set, this policy will coordinate with other tracks sharing the same clock:
-   * - Master (isMaster=true): Updates clock when releasing frames
-   * - Slave (isMaster=false): Checks clock before releasing, may hold/drop frames
-   *
-   * @param clock - The shared clock, or null to disable sync
+   * Master (`isMaster`) advances the clock with each released frame's media
+   * time; slave holds frames that are ahead and discards frames too far
+   * behind. Equivalent to `attachClock` with a master / slave('discard')
+   * binding.
    */
   setSyncClock(clock: SharedPlaybackClock | null): void {
-    this.syncClock = clock;
-    if (clock) {
-      console.log('[VodReleasePolicy] Sync clock set', {
-        renderGroup: clock.renderGroup,
-        isMaster: this.config.isMaster,
-      });
+    this.legacySyncClock = clock;
+    if (!clock) {
+      this.clock = PlaybackClockBinding.none();
+      return;
     }
+    this.clock = this.config.isMaster
+      ? PlaybackClockBinding.master(clock.asMaster())
+      : PlaybackClockBinding.slave(clock.asSlave(), 'discard');
+    this.log('Sync clock set', { renderGroup: clock.renderGroup, isMaster: this.config.isMaster });
   }
 
   /**
-   * Get the current sync clock
+   * Get the clock set with setSyncClock
    */
   getSyncClock(): SharedPlaybackClock | null {
-    return this.syncClock;
+    return this.legacySyncClock;
+  }
+
+  attachClock(binding: PlaybackClockBinding): boolean {
+    this.clock = binding;
+    this.legacySyncClock = null;
+    return true;
   }
 
   onFrameAdded(frame: FrameEntry<T>, group: GroupState<T>): void {
-    // Clear wait timer if this frame was waited for
-    const waitKey = `${frame.groupId}:${frame.objectId}`;
-    if (this.waitStartTime.has(waitKey)) {
-      this.waitStartTime.delete(waitKey);
-      this.log('WAIT RESOLVED', { groupId: frame.groupId, objectId: frame.objectId });
-    }
-
-    // VOD: Initialize nextExpectedGroup from first keyframe received
-    // This handles cases where playback starts mid-stream (e.g., seek, DVR, late join)
+    // Initialize from the first keyframe received
     if (!this.initialized && frame.isKeyframe && frame.objectId === 0) {
       this.nextExpectedGroup = frame.groupId;
       this.initialized = true;
       this.log('INITIALIZED from first keyframe', { startingGroup: frame.groupId });
     }
 
-    // VOD: Only activate the EXPECTED group (strict sequential order)
-    // Don't just activate any keyframe that arrives - wait for the right one
+    // Only activate the EXPECTED group (strict sequential order), even if
+    // the buffer auto-activated a different group (parallel QUIC streams).
     if (frame.isKeyframe && frame.objectId === 0 && frame.groupId === this.nextExpectedGroup) {
       const activeGroupId = this.buffer.getActiveGroupId();
-      // Always activate the expected sequential group, even if PlayoutBuffer auto-activated
-      // a different group (which can happen when frames arrive out of order via parallel QUIC streams)
       if (activeGroupId !== frame.groupId) {
-        // If a different group was incorrectly activated, mark it back to 'receiving'
-        if (activeGroupId >= 0) {
-          const wrongGroup = this.buffer.getGroup(activeGroupId);
-          if (wrongGroup && wrongGroup.status === 'active') {
-            wrongGroup.status = 'receiving';
-            this.log('DEACTIVATED WRONG GROUP', { wrongGroupId: activeGroupId });
-          }
+        const wrongGroup = activeGroupId >= 0 ? this.buffer.getGroup(activeGroupId) : undefined;
+        if (wrongGroup && wrongGroup.status === 'active') {
+          wrongGroup.status = 'receiving';
         }
-        this.buffer.setActiveGroupId(frame.groupId);
-        group.status = 'active';
-        this.log('ACTIVATED EXPECTED GROUP', {
-          groupId: frame.groupId,
-          nextExpected: this.nextExpectedGroup,
-          previousActiveGroup: activeGroupId
-        });
+        this.activate(group);
+        this.log('ACTIVATED EXPECTED GROUP', { groupId: frame.groupId, previousActiveGroup: activeGroupId });
       }
     }
   }
 
   onEndOfGroup(groupId: number, group: GroupState<T>): void {
-    this.log('END_OF_GROUP received', {
-      groupId,
-      framesInGroup: group.frameCount,
-      outputObjectId: group.outputObjectId,
-    });
-
-    // If this is the active group and buffer is empty, complete and promote
     if (groupId === this.buffer.getActiveGroupId() && group.frames.size === 0) {
-      this.completeAndPromote(groupId, 'end_of_group');
+      this.completeAndPromote(group);
     }
   }
 
   getReadyFrames(maxFrames: number): FrameEntry<T>[] {
-    // Check if paused - return no frames while paused
-    if (this.paused) {
+    if (this.phase === 'paused' || this.phase === 'ended' || !this.initialized) {
       return [];
     }
+    const now = this.ticks.now();
 
-    // VOD: Don't output anything until initialized with a keyframe
-    // This prevents outputting frames from the wrong group when parallel QUIC
-    // streams deliver out-of-order (e.g., group 184's P-frame before group 180's keyframe)
-    if (!this.initialized) {
-      return [];
-    }
-
-    const activeGroupId = this.buffer.getActiveGroupId();
-
-    // VOD: If no active group, try to activate the expected sequential group
-    if (activeGroupId < 0) {
-      if (!this.tryActivateNextSequentialGroup()) {
-        // Waiting for next group - reset pacing so frames release immediately when ready
-        this.lastFrameReleaseTime = 0;
+    if (this.phase === 'buffering') {
+      const total = this.totalBufferedFrames();
+      if (total < this.config.minBufferFrames && !this.tailFullyBuffered(total)) {
         return [];
       }
+      this.phase = 'playing';
+      this.log('PLAYBACK STARTED', { bufferedFrames: total });
     }
 
-    const group = this.buffer.getGroup(this.buffer.getActiveGroupId());
-    if (!group || group.status !== 'active') {
-      // Try to activate the expected sequential group
-      if (!this.tryActivateNextSequentialGroup()) {
-        // Waiting for next group - reset pacing so frames release immediately when ready
-        this.lastFrameReleaseTime = 0;
-        return [];
-      }
-      return this.getReadyFrames(maxFrames); // Retry with new active group
-    }
-
-    // Count total buffered frames across all groups
-    const totalBufferedFrames = this.countTotalBufferedFrames();
-
-    // Check minimum buffer requirement for initial playback
-    if (!this.playbackStarted) {
-      if (totalBufferedFrames < this.config.minBufferFrames) {
-        this.log('INITIAL BUFFERING', {
-          groupId: activeGroupId,
-          bufferedFrames: totalBufferedFrames,
-          required: this.config.minBufferFrames,
-        });
-        return [];
-      }
-      this.playbackStarted = true;
-      this.log('PLAYBACK STARTED', { bufferedFrames: totalBufferedFrames });
-    }
-
-    // Rebuffering check - if buffer drops too low during playback, pause until recovered
-    if (this.config.rebufferThreshold > 0) {
-      if (this.isRebuffering) {
-        // Wait until buffer recovers to minBufferFrames
-        if (totalBufferedFrames < this.config.minBufferFrames) {
-          // Rate limit rebuffering logs to once per second
-          const now = Date.now();
-          if (now - this.lastRebufferLog > 1000) {
-            this.log('REBUFFERING', {
-              bufferedFrames: totalBufferedFrames,
-              required: this.config.minBufferFrames,
-            });
-            this.lastRebufferLog = now;
-          }
-          return [];
-        }
-        // Buffer recovered
-        this.isRebuffering = false;
-        this.log('REBUFFER COMPLETE', { bufferedFrames: totalBufferedFrames });
-      } else if (totalBufferedFrames <= this.config.rebufferThreshold) {
-        // Buffer running low - start rebuffering
-        this.isRebuffering = true;
-        this.log('REBUFFER TRIGGERED', {
-          bufferedFrames: totalBufferedFrames,
-          threshold: this.config.rebufferThreshold,
-        });
-        return [];
-      }
-    }
-
-    // VOD frame release: output exactly 1 frame per poll call.
-    // The downstream RAF loop (vsync-locked at 60Hz) consumes 1 frame per tick,
-    // providing the actual display pacing. The frame queue between worker and
-    // renderer absorbs any jitter from the setInterval-based poll.
-    // Simple rate-limiting: don't release faster than the content framerate.
-    // The downstream RAF (vsync at 60Hz) is the display clock; we just need to
-    // avoid feeding it frames faster than the content was produced.
+    let budget = maxFrames;
     if (this.config.enablePacing) {
-      const now = performance.now();
-
-      // Skip this poll if not enough time has passed for the next frame.
-      // Use ideal timestamps (lastRelease += frameDuration) instead of wall clock
-      // to avoid drift between the 16ms setInterval and 16.67ms frame cadence.
+      // Ideal timestamps (last release + frame duration), not the wall
+      // clock, avoid drift between the poll interval and the frame cadence.
       if (this.lastFrameReleaseTime > 0 && now < this.lastFrameReleaseTime) {
         return [];
       }
-
-      // For slave tracks with sync clock, check if we should hold or drop
-      if (this.syncClock && !this.config.isMaster) {
-        const result = this.outputSequentialFramesWithSync(group, 1);
-        if (result.length > 0) {
-          this.lastFrameReleaseTime = (this.lastFrameReleaseTime || now) + this.frameDurationMs;
-          this.stats.framesOutput += result.length;
-          this.stats.currentGopId = this.buffer.getActiveGroupId();
-          this.updateFpsTracking(now, result.length);
-        }
-        this.checkGroupCompletion(group);
-        return result;
-      }
-
-      // Output exactly 1 sequential frame (master or no sync)
-      const result = this.outputSequentialFrames(group, 1);
-
-      if (result.length > 0) {
-        // Advance by exactly one frame duration from the last ideal release time
-        // (not from `now`) to maintain a steady cadence without drift
-        this.lastFrameReleaseTime = (this.lastFrameReleaseTime || now) + this.frameDurationMs;
-        this.stats.framesOutput += result.length;
-        this.stats.currentGopId = this.buffer.getActiveGroupId();
-
-        // Master: update sync clock with released frame's PTS
-        if (this.syncClock && this.config.isMaster && result[0]) {
-          const frame = result[0];
-          // Frame timestamp is in microseconds, clock expects milliseconds
-          const ptsMs = (frame as FrameEntry<T> & { timestamp?: number }).timestamp
-            ? ((frame as FrameEntry<T> & { timestamp?: number }).timestamp! / 1000)
-            : undefined;
-          if (ptsMs !== undefined) {
-            this.syncClock.updateMasterTime(ptsMs);
-          }
-        }
-
-        this.updateFpsTracking(now, result.length);
-      } else {
-        // No frames available - reset pacing timer so next frame releases immediately
-        // This prevents accumulating pacing debt when frames arrive slowly
-        this.lastFrameReleaseTime = 0;
-      }
-
-      // Check if we should complete this group and move to next
-      this.checkGroupCompletion(group);
-
-      return result;
+      budget = Math.min(maxFrames, 1);
     }
 
-    // Non-paced output (original behavior)
-    const result = this.outputSequentialFrames(group, maxFrames);
+    const result: FrameEntry<T>[] = [];
+    // A wait timeout abandons the active group; keep going with the next one
+    // in the same call (bounded by the number of buffered groups).
+    this.syncHeld = false;
+    for (let attempts = this.buffer.getGroupCount() + 1; attempts > 0; attempts--) {
+      let g = this.buffer.getGroup(this.buffer.getActiveGroupId());
+      if (!g || g.status !== 'active') {
+        if (!this.tryActivateNextSequentialGroup(now)) break;
+        g = this.buffer.getGroup(this.buffer.getActiveGroupId())!;
+      }
+      if (!this.gopGateOpen(g)) {
+        break;
+      }
+      if (!this.releaseFrom(g, budget, now, result) || result.length >= budget || this.getPhase() === 'ended') {
+        break;
+      }
+    }
 
     if (result.length > 0) {
+      if (this.config.enablePacing) {
+        this.lastFrameReleaseTime = (this.lastFrameReleaseTime || now) + this.frameDurationMs * result.length;
+      }
       this.stats.framesOutput += result.length;
-      this.stats.currentGopId = activeGroupId;
-      this.log('OUTPUT FRAMES', {
-        count: result.length,
-        groupId: activeGroupId,
-        objectIds: result.map(f => f.objectId),
-        totalOutput: this.stats.framesOutput,
-      });
+      this.stats.currentGopId = this.buffer.getActiveGroupId();
+      this.updateFpsTracking(now, result.length);
+      this.buffer.signalResumed();
+    } else {
+      // No frames: reset pacing so the next frame releases immediately
+      // (no pacing debt when frames arrive slowly).
+      this.lastFrameReleaseTime = 0;
+      if (this.phase === 'playing' && !this.syncHeld) {
+        this.handleUnderrun();
+      }
     }
-
-    // Check if we should complete this group and move to next
-    this.checkGroupCompletion(group);
-
     return result;
   }
 
   tick(_nowMs: number): void {
-    // VOD has no time-based logic by default
-    // However, if maxWaitTimeMs is finite, we could check for stalled waits here
-
-    if (this.config.maxWaitTimeMs !== Infinity) {
-      const now = performance.now();
-      for (const [key, startTime] of this.waitStartTime) {
-        if (now - startTime > this.config.maxWaitTimeMs) {
-          // Waited too long - this would be DVR-like behavior
-          // For pure VOD, this path is not taken
-          this.log('WAIT TIMEOUT', { key, waitedMs: now - startTime });
-          this.waitStartTime.delete(key);
-        }
-      }
-    }
+    // Wait timeouts are evaluated at egress, where the blocked object is known.
   }
 
   getStats(): VodPolicyStats {
-    return { ...this.stats };
+    return { ...this.stats, phase: this.phase };
   }
 
   reset(): void {
     this.stats = this.createInitialStats();
-    this.waitStartTime.clear();
+    this.clearWait();
     this.nextExpectedGroup = -1;
     this.initialized = false;
-    this.isRebuffering = false;
-    this.playbackStarted = false;
-    // Reset pacing timer so frames release immediately after seek
+    this.phase = 'buffering';
+    this.paused = false;
     this.lastFrameReleaseTime = 0;
-    // Reset FPS tracking
     this.fpsWindowStart = 0;
     this.fpsWindowFrames = 0;
-    // Reset sync clock if present (for A/V sync after seek)
-    if (this.syncClock) {
-      this.syncClock.reset();
-    }
+    // Legacy: reset the clock set with setSyncClock (A/V sync after seek)
+    this.legacySyncClock?.reset();
   }
 
   /**
-   * Resume from pause
+   * Re-preroll from the new position; keep counters and framerate. The
+   * cursor waits for the target group's keyframe.
+   */
+  onSeek(groupId: number): void {
+    const active = this.buffer.getActiveGroupId();
+    this.nextExpectedGroup = active >= 0 ? active : groupId;
+    this.initialized = true;
+    this.phase = this.paused ? 'paused' : 'buffering';
+    this.phaseBeforePause = 'buffering';
+    this.lastFrameReleaseTime = 0;
+    this.clearWait();
+  }
+
+  targetDelayMs(): number {
+    return Math.round(this.frameDurationMs * this.config.minBufferFrames);
+  }
+
+  /**
+   * Pause frame release
+   */
+  override pause(): void {
+    if (this.phase === 'ended') return;
+    if (this.phase !== 'paused') this.phaseBeforePause = this.phase;
+    this.phase = 'paused';
+    super.pause();
+  }
+
+  /**
+   * Resume from pause; re-enters pre-buffering if the buffer drained
    */
   override resume(): void {
     super.resume();
+    if (this.phase !== 'paused') return;
+    this.phase = this.phaseBeforePause === 'playing' && this.totalBufferedFrames() < this.config.minBufferFrames
+      ? 'buffering'
+      : this.phaseBeforePause;
+    this.lastFrameReleaseTime = 0;
+    this.clearWait(); // time spent paused must not count toward maxWaitTimeMs
+  }
+
+  /** Current phase */
+  getPhase(): VodPolicyPhase {
+    return this.phase;
+  }
+
+  /** The sanitized configuration in effect */
+  getConfig(): Readonly<VodReleasePolicyConfig> {
+    return this.config;
+  }
+
+  /**
+   * Update target framerate at runtime (e.g. parsed from the first keyframe)
+   */
+  setTargetFramerate(fps: number): void {
+    if (fps >= 1 && fps <= 1000) {
+      this.config.targetFramerate = fps;
+      this.frameDurationMs = 1000 / fps;
+    }
+  }
+
+  /** Set / update the last group of the track (EndOfTrack detection) */
+  setEndGroupId(groupId: number | undefined): void {
+    this.config.endGroupId = groupId !== undefined && Number.isSafeInteger(groupId) && groupId >= 0
+      ? groupId
+      : undefined;
   }
 
   // ============================================================
   // Private helpers
   // ============================================================
 
-  private checkGroupCompletion(group: GroupState<T>): void {
-    // Group is complete when:
-    // 1. Buffer is empty AND
-    // 2. Either END_OF_GROUP received OR waitForCompleteGop=false
-
-    if (group.frames.size > 0) {
-      return; // Still have frames to output
-    }
-
-    if (group.outputObjectId < 0) {
-      return; // Haven't started outputting
-    }
-
-    if (group.endOfGroupReceived) {
-      // Explicit end signal - safe to complete
-      this.completeAndPromote(group.groupId, 'end_of_group');
-    } else if (!this.config.waitForCompleteGop) {
-      // Not waiting for complete GOP - complete immediately when buffer empty
-      // Don't wait for next keyframe - that causes long pauses with large 4K keyframes
-      this.completeAndPromote(group.groupId, 'buffer_empty');
-    }
-    // Otherwise, wait for END_OF_GROUP signal (required for VOD with parallel streams)
-  }
-
-  private completeAndPromote(groupId: number, reason: string): void {
-    this.buffer.completeGroup(groupId, 'finished');
-    this.stats.groupsCompletedNaturally++;
-
-    this.log('GROUP COMPLETED', { groupId, reason });
-
-    // VOD: Move to next SEQUENTIAL group (groupId + 1), not just any available group
-    this.nextExpectedGroup = groupId + 1;
-    this.tryActivateNextSequentialGroup();
-  }
-
-  private lastWaitingForKeyframeLog = 0;
-  private tryActivateNextSequentialGroup(): boolean {
-    // Not yet initialized - wait for first keyframe
-    if (!this.initialized || this.nextExpectedGroup < 0) {
-      // Rate limit this log to once per second
-      const now = Date.now();
-      if (now - this.lastWaitingForKeyframeLog > 1000) {
-        this.log('WAITING FOR FIRST KEYFRAME', {
-          availableGroups: Array.from(this.buffer.getGroupIds()),
-        });
-        this.lastWaitingForKeyframeLog = now;
-      }
-      return false;
-    }
-
-    // VOD: Only activate the next sequential group, never skip or go backward
-    const expectedGroup = this.buffer.getGroup(this.nextExpectedGroup);
-
-    if (expectedGroup && expectedGroup.hasKeyframe) {
-      this.buffer.setActiveGroupId(this.nextExpectedGroup);
-      expectedGroup.status = 'active';
-      this.log('ACTIVATED NEXT SEQUENTIAL GROUP', {
-        groupId: this.nextExpectedGroup,
-      });
-      return true;
-    }
-
-    // Expected group not ready yet - wait for it
-    this.log('WAITING FOR SEQUENTIAL GROUP', {
-      expected: this.nextExpectedGroup,
-      availableGroups: Array.from(this.buffer.getGroupIds()),
-    });
-    return false;
+  private activate(group: GroupState<T>): void {
+    this.buffer.setActiveGroupId(group.groupId);
+    group.status = 'active';
   }
 
   /**
-   * Count total frames buffered across all groups
+   * Releases from `g` in order, walking existing frames (a gap is the span
+   * between consecutive keys, handled as one wait / one report however wide).
+   * @returns true if `g` was abandoned on a wait timeout
    */
-  private countTotalBufferedFrames(): number {
-    let total = 0;
-    for (const groupId of this.buffer.getGroupIds()) {
-      const group = this.buffer.getGroup(groupId);
-      if (group) {
-        total += group.frames.size;
+  private releaseFrom(g: GroupState<T>, budget: number, now: number, result: FrameEntry<T>[]): boolean {
+    let expected = g.outputObjectId < 0 ? 0 : g.outputObjectId;
+    while (result.length < budget) {
+      const oid = this.buffer.nextObjectId(g, expected);
+      if (oid < 0) break;
+      if (oid > expected) {
+        if (!this.waitTimedOut(g.groupId, expected, now)) {
+          return false; // VOD: wait for the missing frame(s)
+        }
+        this.stats.waitTimeouts++;
+        this.clearWait();
+        if (this.config.gapSkipMode === 'group') {
+          this.abandonGroup(g);
+          return true;
+        }
+        this.buffer.reportMissing(g.groupId, expected, oid - 1, 'WaitTimeout');
+        g.outputObjectId = oid;
       }
+      expected = oid + 1;
+
+      const frame = g.frames.get(oid)!;
+      let render = true;
+      if (frame.mediaTimeUs !== undefined && this.clock.role === 'slave') {
+        const decision = this.clock.check(frame.mediaTimeUs);
+        if (decision === 'hold') {
+          this.stats.framesHeld++;
+          this.syncHeld = true;
+          return false;
+        }
+        if (decision === 'drop') {
+          this.stats.framesDroppedSync++;
+          if (this.clock.dropAction === 'discard') {
+            this.buffer.discardFrame(g, oid);
+            g.outputObjectId = oid + 1;
+            this.buffer.reportMissing(g.groupId, oid, oid, 'SyncBehind');
+            continue;
+          }
+          render = false;
+        }
+      }
+
+      this.clearWait();
+      const taken = this.buffer.takeFrame(g, oid);
+      taken.shouldRender = render;
+      result.push(taken);
+      g.outputObjectId = oid + 1;
+      if (this.clock.role === 'master' && taken.mediaTimeUs !== undefined) {
+        this.clock.onReleased(taken.mediaTimeUs);
+      }
+    }
+    this.checkGroupCompletion(g);
+    return false;
+  }
+
+  private waitTimedOut(groupId: number, objectId: number, now: number): boolean {
+    if (this.waitGroupId !== groupId || this.waitObjectId !== objectId) {
+      this.waitGroupId = groupId;
+      this.waitObjectId = objectId;
+      this.waitStart = now;
+      this.stats.waitedForFrames++;
+      return this.config.maxWaitTimeMs === 0;
+    }
+    return now - this.waitStart >= this.config.maxWaitTimeMs;
+  }
+
+  private clearWait(): void {
+    this.waitGroupId = -1;
+    this.waitObjectId = -1;
+  }
+
+  /** Abandon the rest of `g` and resume at a decodable point */
+  private abandonGroup(g: GroupState<T>): void {
+    this.buffer.completeGroup(g.groupId, 'skipped', 'WaitTimeout');
+    if (this.checkEnded(g.groupId)) {
+      return;
+    }
+    const next = this.buffer.findNextKeyframeGroup(g.groupId);
+    this.nextExpectedGroup = next ? next.groupId : g.groupId + 1;
+    if (next) {
+      this.activate(next);
+    } else {
+      this.tryActivateNextSequentialGroup(this.ticks.now());
+    }
+  }
+
+  private handleUnderrun(): void {
+    const end = this.config.endGroupId;
+    if (end !== undefined) {
+      const last = this.buffer.getGroup(end);
+      if (last && isTerminalStatus(last.status)) {
+        return; // content is over, not starved
+      }
+    }
+    this.buffer.signalUnderrun();
+    if (this.config.rebufferThreshold > 0 && this.totalBufferedFrames() <= this.config.rebufferThreshold) {
+      this.phase = 'buffering';
+      this.stats.rebuffers++;
+      this.log('REBUFFER TRIGGERED', { threshold: this.config.rebufferThreshold });
+    }
+  }
+
+  /** Complete-GOP gate for a group that has not started output yet */
+  private gopGateOpen(g: GroupState<T>): boolean {
+    if (!this.config.waitForCompleteGop || g.outputObjectId >= 0) {
+      return true;
+    }
+    return g.endOfGroupReceived || this.hasLaterGroup(g.groupId);
+  }
+
+  private hasLaterGroup(groupId: number): boolean {
+    const ids = this.buffer.getSortedGroupIds();
+    return ids.length > 0 && ids[ids.length - 1] > groupId;
+  }
+
+  /**
+   * True when the final group is fully buffered, so pre-roll may start with
+   * fewer than minBufferFrames (short clip / tail after a seek)
+   */
+  private tailFullyBuffered(total: number): boolean {
+    const end = this.config.endGroupId;
+    if (end === undefined) {
+      return false;
+    }
+    const last = this.buffer.getGroup(end);
+    return !!last && last.endOfGroupReceived && total > 0;
+  }
+
+  /** Transition to ended when `groupId` is the last group. @returns true if ended. */
+  private checkEnded(groupId: number): boolean {
+    const end = this.config.endGroupId;
+    if (end === undefined || groupId < end) {
+      return false;
+    }
+    this.phase = 'ended';
+    if (this.buffer.hasEventSink()) {
+      this.buffer.emit(makePlayoutEvent('EndOfTrack', { groupId }));
+    }
+    this.log('END OF TRACK', { groupId });
+    return true;
+  }
+
+  private checkGroupCompletion(group: GroupState<T>): void {
+    if (group.frames.size > 0 || group.outputObjectId < 0) {
+      return;
+    }
+    if (group.endOfGroupReceived || !this.config.waitForCompleteGop || this.hasLaterGroup(group.groupId)) {
+      this.completeAndPromote(group);
+    }
+  }
+
+  private completeAndPromote(group: GroupState<T>): void {
+    const groupId = group.groupId;
+    if (!isTerminalStatus(group.status)) {
+      this.buffer.completeGroup(groupId, 'finished');
+      this.stats.groupsCompletedNaturally++;
+    }
+    if (group.endOfGroupReceived && this.checkEnded(groupId)) {
+      return;
+    }
+    // Move to the next SEQUENTIAL group (groupId + 1), never any available group
+    this.nextExpectedGroup = groupId + 1;
+    this.tryActivateNextSequentialGroup(this.ticks.now());
+  }
+
+  private tryActivateNextSequentialGroup(now: number): boolean {
+    if (!this.initialized || this.nextExpectedGroup < 0) {
+      return false;
+    }
+    const ids = this.buffer.getSortedGroupIds();
+    const highest = ids.length > 0 ? ids[ids.length - 1] : -1;
+    for (let guard = ids.length + 1; guard > 0; guard--) {
+      const expected = this.buffer.getGroup(this.nextExpectedGroup);
+      if (expected && isTerminalStatus(expected.status)) {
+        // Skipped shell (transport-unavailable) or abandoned: move past it
+        if (this.checkEnded(expected.groupId)) return false;
+        this.nextExpectedGroup++;
+        continue;
+      }
+      if (expected && expected.hasKeyframe) {
+        this.activate(expected);
+        this.log('ACTIVATED NEXT SEQUENTIAL GROUP', { groupId: this.nextExpectedGroup });
+        return true;
+      }
+      // Expected group (or its keyframe) not here yet. DVR: give up after
+      // maxWaitTimeMs if later content exists.
+      if (highest > this.nextExpectedGroup && this.config.maxWaitTimeMs !== Infinity
+        && this.waitTimedOut(this.nextExpectedGroup, -1, now)) {
+        this.stats.waitTimeouts++;
+        this.clearWait();
+        if (expected) {
+          this.buffer.completeGroup(expected.groupId, 'skipped', 'WaitTimeout');
+        }
+        const next = this.buffer.findNextKeyframeGroup(this.nextExpectedGroup);
+        if (!next) return false;
+        this.nextExpectedGroup = next.groupId;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private totalBufferedFrames(): number {
+    let total = 0;
+    for (const group of this.buffer.getAllGroups().values()) {
+      total += group.frames.size;
     }
     return total;
   }
 
-  /**
-   * Output sequential frames with sync clock checking (for slave tracks)
-   *
-   * Checks each frame against the sync clock:
-   * - 'release': frame is within sync window, output it
-   * - 'hold': frame is ahead of master, don't release yet
-   * - 'drop': frame is too far behind, discard it
-   */
-  private outputSequentialFramesWithSync(
-    group: GroupState<T>,
-    maxFrames: number
-  ): FrameEntry<T>[] {
-    if (!this.syncClock) {
-      return this.outputSequentialFrames(group, maxFrames);
-    }
-
-    const result: FrameEntry<T>[] = [];
-    const startObjectId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
-
-    for (
-      let objId = startObjectId;
-      objId <= group.highestObjectId && result.length < maxFrames;
-      objId++
-    ) {
-      const frame = group.frames.get(objId);
-
-      if (!frame) {
-        // Gap - stop here
-        break;
-      }
-
-      // Get frame PTS (timestamp is in microseconds)
-      const frameWithTs = frame as FrameEntry<T> & { timestamp?: number };
-      const ptsMs = frameWithTs.timestamp ? frameWithTs.timestamp / 1000 : undefined;
-
-      if (ptsMs !== undefined) {
-        const { decision, deltaMs } = this.syncClock.canRelease(ptsMs);
-
-        if (decision === 'hold') {
-          // Frame is ahead of master - wait
-          this.stats.framesHeld++;
-          this.log('SYNC HOLD', { objId, ptsMs, deltaMs });
-          break; // Stop processing, try again next tick
-        }
-
-        if (decision === 'drop') {
-          // Frame is too far behind - discard
-          this.stats.framesDroppedSync++;
-          this.log('SYNC DROP', { objId, ptsMs, deltaMs });
-          group.frames.delete(objId);
-          group.outputObjectId = objId + 1;
-          continue; // Skip to next frame
-        }
-      }
-
-      // Release this frame
-      result.push(frame);
-      group.frames.delete(objId);
-      group.outputObjectId = objId + 1;
-    }
-
-    return result;
-  }
-
-  /**
-   * Update FPS tracking for diagnostics
-   */
   private updateFpsTracking(now: number, frameCount: number): void {
+    if (!this.debug) return;
     this.fpsWindowFrames += frameCount;
     if (this.fpsWindowStart === 0) {
       this.fpsWindowStart = now;
     } else if (now - this.fpsWindowStart >= 1000) {
       const actualFps = (this.fpsWindowFrames * 1000) / (now - this.fpsWindowStart);
-      console.log(`[VodReleasePolicy] FPS: ${actualFps.toFixed(1)} (target: ${this.config.targetFramerate}, frameDuration: ${this.frameDurationMs.toFixed(2)}ms)`);
+      this.log('FPS', { actual: actualFps.toFixed(1), target: this.config.targetFramerate });
       this.fpsWindowStart = now;
       this.fpsWindowFrames = 0;
     }
@@ -649,6 +701,9 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
       currentGopId: -1,
       framesHeld: 0,
       framesDroppedSync: 0,
+      waitTimeouts: 0,
+      rebuffers: 0,
+      phase: 'buffering',
     };
   }
 }

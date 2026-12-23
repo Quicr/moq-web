@@ -16,6 +16,8 @@
  */
 
 import type { PlayoutBuffer, FrameEntry, GroupState } from './playout-buffer.js';
+import type { PlaybackClockBinding } from './shared-playback-clock.js';
+import type { TickProvider } from './tick-provider.js';
 
 /**
  * Policy-specific statistics
@@ -51,6 +53,14 @@ export interface ReleasePolicy<T> {
    * @param buffer - The PlayoutBuffer this policy controls
    */
   initialize(buffer: PlayoutBuffer<T>): void;
+
+  /**
+   * Called when the buffer sees the first frame of a new group (optional)
+   *
+   * Lets the policy install per-group bookkeeping (e.g. deadlines). The
+   * group has already been inserted into the buffer.
+   */
+  onGroupCreated?(groupId: number, group: GroupState<T>): void;
 
   /**
    * Called when a new frame is added to the buffer
@@ -126,6 +136,43 @@ export interface ReleasePolicy<T> {
    * Check if frame release is paused (optional)
    */
   isPaused?(): boolean;
+
+  /**
+   * Called by `PlayoutBuffer.seekTo` after every group below `groupId`
+   * was discarded and the seek floor installed (optional).
+   *
+   * Policies drop timing state tied to the old position (pending skips,
+   * pacing cursors, audio anchors). When absent the buffer calls `reset()`.
+   */
+  onSeek?(groupId: number): void;
+
+  /**
+   * Bind this policy to a shared playback clock (optional)
+   *
+   * Masters advance the clock with each released frame's media time;
+   * slaves consult it before releasing (hold stops the batch, drop applies
+   * the binding's SyncDropAction). Pass `PlaybackClockBinding.none()` to
+   * detach.
+   *
+   * @returns true if the policy supports clock synchronization
+   */
+  attachClock?(binding: PlaybackClockBinding): boolean;
+
+  /**
+   * The playout delay (ms) the policy is currently targeting (optional)
+   *
+   * Live / audio: the (possibly adaptive) jitter delay. VOD: the pre-roll
+   * duration. Used by `PlayoutBuffer.bufferHealth()`.
+   */
+  targetDelayMs?(): number;
+
+  /**
+   * A tick provider the policy was constructed with (optional)
+   *
+   * A buffer constructed without an explicit `tickProvider` adopts this
+   * one, so a policy and its buffer always share a single clock.
+   */
+  getTickProvider?(): TickProvider | undefined;
 }
 
 /**
@@ -193,6 +240,22 @@ export abstract class BaseReleasePolicy<T> implements ReleasePolicy<T> {
     return this.paused;
   }
 
+  onGroupCreated(_groupId: number, _group: GroupState<T>): void {
+    // No per-group bookkeeping by default
+  }
+
+  onSeek(_groupId: number): void {
+    this.reset();
+  }
+
+  attachClock(_binding: PlaybackClockBinding): boolean {
+    return false;
+  }
+
+  targetDelayMs(): number {
+    return 0;
+  }
+
   abstract onFrameAdded(frame: FrameEntry<T>, group: GroupState<T>): void;
   abstract onEndOfGroup(groupId: number, group: GroupState<T>): void;
   abstract getReadyFrames(maxFrames: number): FrameEntry<T>[];
@@ -223,6 +286,20 @@ export abstract class BaseReleasePolicy<T> implements ReleasePolicy<T> {
   }
 
   /**
+   * Utility: Promote to the lowest non-terminal group above the active one
+   * (keyframe or not). @returns true if a group was promoted.
+   */
+  protected promoteNextGroup(): boolean {
+    const next = this.buffer.findNextGroup(this.buffer.getActiveGroupId());
+    if (next) {
+      this.buffer.setActiveGroupId(next.groupId);
+      next.status = 'active';
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Utility: Output sequential frames from a group
    *
    * Common pattern: output frames in order starting from outputObjectId.
@@ -236,17 +313,13 @@ export abstract class BaseReleasePolicy<T> implements ReleasePolicy<T> {
     checkReady?: (frame: FrameEntry<T>) => boolean
   ): FrameEntry<T>[] {
     const result: FrameEntry<T>[] = [];
-    const startObjectId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
+    let objId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
 
-    for (
-      let objId = startObjectId;
-      objId <= group.highestObjectId && result.length < maxFrames;
-      objId++
-    ) {
+    while (result.length < maxFrames) {
       const frame = group.frames.get(objId);
 
       if (!frame) {
-        // Gap - stop here
+        // Gap (or end of buffered frames) - stop here
         break;
       }
 
@@ -255,9 +328,8 @@ export abstract class BaseReleasePolicy<T> implements ReleasePolicy<T> {
         break;
       }
 
-      result.push(frame);
-      group.frames.delete(objId);
-      group.outputObjectId = objId + 1;
+      result.push(this.buffer.takeFrame(group, objId));
+      group.outputObjectId = ++objId;
     }
 
     return result;

@@ -4,13 +4,22 @@
 /**
  * @fileoverview LiveReleasePolicy - Deadline-based release for live content
  *
- * This policy implements all functionality from GroupArbiter:
- * - Jitter buffer for network variance absorption
+ * Port of Kairos `live_release_policy.hpp`:
+ * - Jitter buffer for network variance absorption (fixed, or adaptive via
+ *   JitterEstimator, capped at maxLatency)
  * - Per-group deadlines with configurable calculation modes
- * - Catch-up mode for deep buffer recovery
+ * - Catch-up mode for deep buffer recovery (counts frames queued
+ *   downstream, see `PlayoutBuffer.reportDownstreamQueue`), with an
+ *   optional SVC temporal-layer drop
  * - Skip-to-latest for aggressive latency control
  * - Partial group decode support
  * - TimingEstimator for GOP duration estimation
+ * - Structured events (missing ranges, SVC drops, abandoned groups,
+ *   catch-up batches)
+ * - SVC spatial-layer catch-up drop, sticky for the rest of the group
+ * - Repair awareness: catch-up backs off after an FEC / retransmission
+ *   repair, and the catch-up finale prefers a primary frame
+ * - Playback-clock binding (master advances, slave holds / drops)
  *
  * Used when catalog.track.isLive === true or explicitly configured.
  */
@@ -18,12 +27,14 @@
 import { BaseReleasePolicy, type ReleasePolicyStats } from './release-policy.js';
 import type { FrameEntry, GroupState, PlayoutBuffer } from './playout-buffer.js';
 import type { TickProvider } from './tick-provider.js';
-import { MonotonicTickProvider } from './tick-provider.js';
 import { TimingEstimator } from './timing-estimator.js';
+import { JitterEstimator, type JitterEstimatorConfig } from './jitter-estimator.js';
+import { PlaybackClockBinding } from './shared-playback-clock.js';
+import { makePlayoutEvent, type DropReason } from './playout-events.js';
 
 /**
  * Live policy configuration
- * Matches the original TimingConfig from GroupArbiter
+ * Matches the original TimingConfig from GroupArbiter / Kairos
  */
 export interface LiveReleasePolicyConfig {
   // Catalog-derived hints (optional)
@@ -37,12 +48,12 @@ export interface LiveReleasePolicyConfig {
   estimatedGopDuration: number;
   /** Maximum acceptable end-to-end latency in ms (default: 500) */
   maxLatency: number;
-  /** Per-frame jitter buffer delay in ms (default: 50) */
+  /** Per-frame jitter buffer delay in ms (default: 50; starting value when adaptive) */
   jitterDelay: number;
   /** Deadline extension when no keyframe available in ms (default: 200) */
   deadlineExtension: number;
 
-  // Buffer limits
+  // Buffer limits (informational; the buffer enforces its own config)
   /** Maximum groups to track simultaneously (default: 4) */
   maxActiveGroups: number;
   /** Maximum frames per group (default: 120) */
@@ -61,10 +72,32 @@ export interface LiveReleasePolicyConfig {
   // Catch-up / buffer flush settings
   /** Enable catch-up mode when buffer gets too deep (default: true) */
   enableCatchUp: boolean;
-  /** Number of ready frames that triggers catch-up mode (default: 5) */
+  /** Ready frames (plus frames queued downstream) that trigger catch-up mode (default: 5) */
   catchUpThreshold: number;
   /** Maximum frames to flush in a single catch-up batch (default: 30) */
   maxCatchUpFrames: number;
+  /**
+   * SVC-aware catch-up drop: during catch-up, non-keyframes with
+   * `temporalLayerId >= threshold` (and > 0) are dropped instead of decoded
+   * (`ObjectsMissing / SvcLayer`). Default: Infinity (disabled).
+   */
+  svcCatchUpDropThreshold: number;
+  /**
+   * SVC spatial-layer catch-up drop: during catch-up, frames with
+   * `spatialLayerId >= threshold` (and > 0) are dropped — and keep being
+   * dropped for the rest of that group even after catch-up ends, because a
+   * spatial layer predicts from the same layer in earlier time steps. Output
+   * returns to full resolution at the next group's keyframe. The base layer
+   * is never dropped. Default: Infinity (disabled).
+   */
+  svcSpatialCatchUpDropThreshold: number;
+  /**
+   * Suppress catch-up for this long (ms) after a repaired frame arrives,
+   * unless the backlog reaches twice `catchUpThreshold`: a repair releases
+   * a transient burst that should play out rather than be flushed.
+   * Default: 0 (disabled).
+   */
+  repairCatchUpBackoff: number;
 
   // Deadline mode
   /**
@@ -73,6 +106,16 @@ export interface LiveReleasePolicyConfig {
    * - false: deadline = gopDuration + maxLatency (wait for full GOP, good for streaming)
    */
   useLatencyDeadline: boolean;
+
+  /**
+   * Follow a JitterEstimator percentile target instead of the fixed
+   * jitterDelay (which becomes the starting value). Never above maxLatency.
+   * (default: false)
+   */
+  adaptiveJitter: boolean;
+
+  /** Estimator tuning used when adaptiveJitter is true (ms) */
+  jitterEstimator?: Partial<JitterEstimatorConfig>;
 
   /** Enable debug logging (default: false) */
   debug: boolean;
@@ -95,18 +138,83 @@ export const DEFAULT_LIVE_POLICY_CONFIG: LiveReleasePolicyConfig = {
   enableCatchUp: true,
   catchUpThreshold: 5,
   maxCatchUpFrames: 30,
+  svcCatchUpDropThreshold: Number.POSITIVE_INFINITY,
+  svcSpatialCatchUpDropThreshold: Number.POSITIVE_INFINITY,
+  repairCatchUpBackoff: 0,
   useLatencyDeadline: true,
+  adaptiveJitter: false,
   debug: false,
 };
 
 /**
- * Per-group deadline metadata (not stored in PlayoutBuffer's GroupState)
+ * Named latency profiles (identical to Kairos `LatencyProfile`)
  */
-interface GroupDeadlineInfo {
-  deadlineTick: number;
-  deadlineTime: number;  // Wall-clock deadline (performance.now())
-  locTimestampBase: number;
-  locTimescale: number;
+export type LatencyProfile = 'UltraLow' | 'Interactive' | 'LowLatencyLive' | 'LiveStreaming' | 'Broadcast';
+
+/**
+ * Profile defaults (ms). Fields not listed keep DEFAULT_LIVE_POLICY_CONFIG.
+ */
+export const LATENCY_PROFILES: Readonly<Record<LatencyProfile, Readonly<Partial<LiveReleasePolicyConfig>>>> = {
+  UltraLow: {
+    maxLatency: 50, jitterDelay: 10, estimatedGopDuration: 500, skipToLatestGroup: true,
+    enableCatchUp: true, catchUpThreshold: 2, useLatencyDeadline: true, skipGraceFrames: 1,
+  },
+  Interactive: {
+    maxLatency: 100, jitterDelay: 30, estimatedGopDuration: 1000, skipToLatestGroup: false,
+    enableCatchUp: true, catchUpThreshold: 5, useLatencyDeadline: true, skipGraceFrames: 3,
+  },
+  LowLatencyLive: {
+    maxLatency: 500, jitterDelay: 50, estimatedGopDuration: 1000, skipToLatestGroup: false,
+    enableCatchUp: true, catchUpThreshold: 8, useLatencyDeadline: true, skipGraceFrames: 5,
+  },
+  LiveStreaming: {
+    maxLatency: 2000, jitterDelay: 100, estimatedGopDuration: 2000, skipToLatestGroup: false,
+    enableCatchUp: true, catchUpThreshold: 15, useLatencyDeadline: false, skipGraceFrames: 10,
+  },
+  Broadcast: {
+    maxLatency: 5000, jitterDelay: 200, estimatedGopDuration: 2000, skipToLatestGroup: false,
+    enableCatchUp: false, catchUpThreshold: 30, useLatencyDeadline: false, skipGraceFrames: 20,
+  },
+};
+
+/**
+ * Live policy config for a latency profile, with optional overrides
+ */
+export function liveConfigFromProfile(
+  profile: LatencyProfile,
+  overrides: Partial<LiveReleasePolicyConfig> = {},
+): LiveReleasePolicyConfig {
+  return sanitizeLiveConfig({ ...DEFAULT_LIVE_POLICY_CONFIG, ...LATENCY_PROFILES[profile], ...overrides });
+}
+
+function orDefault(v: number | undefined, ok: (x: number) => boolean, fallback: number): number {
+  return v !== undefined && ok(v) ? v : fallback;
+}
+
+/**
+ * Clamp a live config into range (degenerate values fall back to defaults)
+ */
+export function sanitizeLiveConfig(c: LiveReleasePolicyConfig): LiveReleasePolicyConfig {
+  const d = DEFAULT_LIVE_POLICY_CONFIG;
+  const positive = (x: number) => x > 0 && Number.isFinite(x);
+  const nonNegative = (x: number) => x >= 0 && Number.isFinite(x);
+  return {
+    ...c,
+    estimatedGopDuration: orDefault(c.estimatedGopDuration, positive, d.estimatedGopDuration),
+    maxLatency: orDefault(c.maxLatency, positive, d.maxLatency),
+    jitterDelay: orDefault(c.jitterDelay, nonNegative, d.jitterDelay),
+    deadlineExtension: orDefault(c.deadlineExtension, nonNegative, d.deadlineExtension),
+    skipGraceFrames: Math.floor(orDefault(c.skipGraceFrames, nonNegative, d.skipGraceFrames)),
+    catchUpThreshold: Math.max(1, Math.floor(orDefault(c.catchUpThreshold, positive, d.catchUpThreshold))),
+    maxCatchUpFrames: Math.max(1, Math.floor(orDefault(c.maxCatchUpFrames, positive, d.maxCatchUpFrames))),
+    svcCatchUpDropThreshold: c.svcCatchUpDropThreshold >= 1
+      ? c.svcCatchUpDropThreshold
+      : d.svcCatchUpDropThreshold,
+    svcSpatialCatchUpDropThreshold: c.svcSpatialCatchUpDropThreshold >= 1
+      ? c.svcSpatialCatchUpDropThreshold
+      : d.svcSpatialCatchUpDropThreshold,
+    repairCatchUpBackoff: orDefault(c.repairCatchUpBackoff, nonNegative, d.repairCatchUpBackoff),
+  };
 }
 
 /**
@@ -127,282 +235,520 @@ export interface LivePolicyStats extends ReleasePolicyStats {
   estimatedGopDuration: number;
   avgOutputLatency: number;
   maxOutputLatency: number;
+  /** Effective per-frame jitter delay (ms, adaptive or fixed) */
+  jitterDelay: number;
+  adaptiveJitter: boolean;
+  jitterRfc3550Ms: number;
+  jitterQuantileMs: number;
+  syncHolds: number;
+  syncDrops: number;
+  /** Frames dropped by the sticky spatial-layer rule */
+  svcSpatialDrops: number;
+  /** True while the active group is under the sticky spatial drop */
+  svcSpatialDropActive: boolean;
+  /** Fraction of accepted frames that arrived through repair */
+  repairRate: number;
+  /** Catch-ups suppressed by the repair backoff */
+  catchUpRepairBackoffs: number;
 }
 
 /**
  * LiveReleasePolicy - Full-featured deadline-based frame release
- *
- * Implements all GroupArbiter functionality within the PlayoutBuffer architecture.
  */
 export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
   readonly name = 'live';
 
   private config: LiveReleasePolicyConfig;
-  private tickProvider: TickProvider;
+  private readonly preferredTicks?: TickProvider;
+  private ticks!: TickProvider;
   private timingEstimator: TimingEstimator;
+  private jitterEstimator: JitterEstimator | null = null;
+  private jitterDelay: number;
   private stats: LivePolicyStats;
-
-  // Per-group deadline tracking (parallel to PlayoutBuffer's groups)
-  private groupDeadlines: Map<number, GroupDeadlineInfo> = new Map();
+  private clock = PlaybackClockBinding.none();
 
   // Skip-to-latest tracking
   private pendingSkipGroupId = -1;
   private pendingSkipFrameCount = 0;
 
-  // Timing sync
-  private syncCounter = 0;
+  // Sticky spatial drop: the group under it (-1 = none)
+  private spatialDropGroup = -1;
+  private spatialDrops = 0;
 
-  // Debug counters
-  private pollCount = 0;
-  private emptyPollCount = 0;
+  // Repair backoff
+  private lastRepairAt = 0;
+  private sawRepair = false;
+  private repairBackoffs = 0;
 
+  // Reusable scratch for coalescing skipped objectIds (no per-call allocation)
+  private missingFirst = -1;
+  private missingLast = -1;
+
+  /**
+   * @param config - Policy configuration
+   * @param tickProvider - Optional clock; a buffer built without its own
+   *                       `tickProvider` adopts it
+   */
   constructor(
     config: Partial<LiveReleasePolicyConfig> = {},
     tickProvider?: TickProvider
   ) {
     super();
-    this.config = { ...DEFAULT_LIVE_POLICY_CONFIG, ...config };
-    this.tickProvider = tickProvider ?? new MonotonicTickProvider();
+    this.config = sanitizeLiveConfig({ ...DEFAULT_LIVE_POLICY_CONFIG, ...config });
+    this.preferredTicks = tickProvider;
     this.timingEstimator = new TimingEstimator({
       initialGopDuration: this.config.estimatedGopDuration,
       catalogFramerate: this.config.catalogFramerate,
       catalogTimescale: this.config.catalogTimescale,
     });
+    this.jitterDelay = this.config.jitterDelay;
+    if (this.config.adaptiveJitter) {
+      this.jitterEstimator = new JitterEstimator({
+        ...this.config.jitterEstimator,
+        initialDelay: this.config.jitterDelay,
+      });
+      this.jitterDelay = this.boundedJitter(this.jitterEstimator.targetDelay());
+    }
     this.stats = this.createInitialStats();
     this.debug = this.config.debug;
   }
 
+  getTickProvider(): TickProvider | undefined {
+    return this.preferredTicks;
+  }
+
   initialize(buffer: PlayoutBuffer<T>): void {
     super.initialize(buffer);
+    this.ticks = buffer.getTickProvider();
+  }
+
+  onGroupCreated(groupId: number, group: GroupState<T>): void {
+    this.stats.groupsReceived++;
+    const gopDurationMs = this.timingEstimator.getEstimatedGopDuration();
+    const deadlineMs = this.config.useLatencyDeadline
+      ? this.config.maxLatency
+      : gopDurationMs + this.config.maxLatency;
+    group.deadlineTick = this.ticks.currentTick + this.ticks.msToTicks(deadlineMs);
+    group.deadlineTime = this.ticks.now() + deadlineMs;
+    this.log('NEW GROUP', { groupId, deadlineMs, activeGroupId: this.buffer.getActiveGroupId() });
   }
 
   onFrameAdded(frame: FrameEntry<T>, group: GroupState<T>): void {
-    // Tick once per frame (amortized timing)
-    this.tickProvider.tick();
     this.stats.framesReceived++;
 
-    // Periodic wall-clock sync (every ~100 frames)
-    this.syncCounter++;
-    if (this.syncCounter >= 100) {
-      this.tickProvider.sync();
-      this.syncCounter = 0;
-    }
-
-    // Create deadline info for new groups
-    if (!this.groupDeadlines.has(frame.groupId)) {
-      this.createGroupDeadline(frame.groupId);
-    }
-
-    // Update timing estimator on keyframe
     if (frame.isKeyframe) {
-      this.timingEstimator.onKeyframe(frame.groupId, frame.locTimestamp, frame.locTimescale);
+      this.timingEstimator.onKeyframe(group.groupId, frame.locTimestamp, frame.locTimescale ?? group.locTimescale);
     }
 
-    // Update LOC timing info
-    const deadlineInfo = this.groupDeadlines.get(frame.groupId)!;
-    if (frame.locTimestamp !== undefined && deadlineInfo.locTimestampBase < 0) {
-      deadlineInfo.locTimestampBase = frame.locTimestamp;
-      deadlineInfo.locTimescale = frame.locTimescale ?? 1_000_000;
+    if (frame.source === 'repair') {
+      this.lastRepairAt = frame.receivedAt;
+      this.sawRepair = true;
     }
 
-    // Handle active group selection
+    if (this.jitterEstimator && frame.mediaTimeUs !== undefined && frame.source === 'primary') {
+      this.jitterEstimator.observe(frame.receivedAt, frame.mediaTimeUs);
+      this.jitterDelay = this.boundedJitter(this.jitterEstimator.targetDelay());
+    }
+
+    // A lower-id group that just arrived takes over, so frames stay in
+    // strict (groupId, objectId) decode order.
     const activeGroupId = this.buffer.getActiveGroupId();
-    if (activeGroupId < 0) {
-      this.buffer.setActiveGroupId(frame.groupId);
-      group.status = 'active';
-    } else if (frame.groupId < activeGroupId) {
-      // Found lower groupId - switch to it
+    if (activeGroupId >= 0 && group.groupId < activeGroupId) {
       const oldActive = this.buffer.getGroup(activeGroupId);
       if (oldActive && oldActive.status === 'active') {
         oldActive.status = 'receiving';
       }
-      this.buffer.setActiveGroupId(frame.groupId);
+      this.buffer.setActiveGroupId(group.groupId);
       group.status = 'active';
     }
 
-    // Skip-to-latest tracking
-    if (this.config.skipToLatestGroup && frame.groupId > this.buffer.getActiveGroupId()) {
-      if (group.hasKeyframe) {
-        if (frame.groupId > this.pendingSkipGroupId) {
-          this.pendingSkipGroupId = frame.groupId;
-          this.pendingSkipFrameCount = 1;
-        } else if (frame.groupId === this.pendingSkipGroupId) {
-          this.pendingSkipFrameCount++;
-        }
-
-        if (this.pendingSkipFrameCount >= this.config.skipGraceFrames) {
-          this.executeSkipToLatest();
-        }
-      }
+    if (this.config.skipToLatestGroup && group.groupId > this.buffer.getActiveGroupId()) {
+      this.trackSkipToLatest(group);
     }
   }
 
   onEndOfGroup(groupId: number, group: GroupState<T>): void {
-    this.log('END_OF_GROUP', {
-      groupId,
-      framesRemaining: group.frames.size,
-      outputObjectId: group.outputObjectId,
-    });
-
-    // If active group with no frames remaining, complete it
     if (groupId === this.buffer.getActiveGroupId() && group.frames.size === 0 && group.outputObjectId >= 0) {
-      this.buffer.completeGroup(groupId, 'finished');
-      this.stats.groupsCompleted++;
-      this.promoteToNextGroup();
+      this.finishGroup(groupId);
+      this.promoteNextGroup();
     }
   }
 
   getReadyFrames(maxFrames: number): FrameEntry<T>[] {
     const result: FrameEntry<T>[] = [];
-    this.pollCount++;
 
-    // Update group states (check deadlines)
     this.updateGroupStates();
 
-    // Get active group
-    const activeGroupId = this.buffer.getActiveGroupId();
-    let activeGroup = this.buffer.getGroup(activeGroupId);
-
+    let activeGroup = this.buffer.getGroup(this.buffer.getActiveGroupId());
     if (!activeGroup || activeGroup.status !== 'active') {
-      if (!this.promoteToNextGroup()) {
-        this.emptyPollCount++;
-        if (this.debug && this.emptyPollCount % 60 === 1) {
-          this.logNoActiveGroup();
-        }
+      this.promoteNextGroup();
+      activeGroup = this.buffer.getGroup(this.buffer.getActiveGroupId());
+      if (!activeGroup || activeGroup.status !== 'active') {
         return result;
       }
-      activeGroup = this.buffer.getGroup(this.buffer.getActiveGroupId())!;
     }
 
-    const now = performance.now();
-
-    // Check catch-up mode
-    const readyFrameCount = this.countReadyFrames(activeGroup, now);
-    const inCatchUpMode = this.config.enableCatchUp && readyFrameCount >= this.config.catchUpThreshold;
-
-    if (inCatchUpMode) {
+    const now = this.ticks.now();
+    const bufferStats = this.buffer.getMutableStats();
+    const readyCount = this.countReadyFrames(activeGroup, now);
+    // Frames already queued downstream (decoder / renderer) are latency
+    // too, so they count toward the catch-up threshold.
+    const backlog = readyCount + this.buffer.getDownstreamQueued();
+    let inCatchUp = this.config.enableCatchUp && readyCount > 0 && backlog >= this.config.catchUpThreshold;
+    if (inCatchUp && this.inRepairBackoff(now) && backlog < 2 * this.config.catchUpThreshold) {
+      // A repair just released a transient burst: let it play out.
+      this.repairBackoffs++;
+      inCatchUp = false;
+    }
+    if (inCatchUp) {
       this.stats.catchUpEvents++;
-      this.log('CATCH-UP MODE', { groupId: activeGroupId, readyFrames: readyFrameCount });
+      bufferStats.catchUpEvents++;
     }
+    const effectiveMax = inCatchUp ? Math.min(readyCount, this.config.maxCatchUpFrames) : maxFrames;
 
-    const effectiveMaxFrames = inCatchUpMode
-      ? Math.min(readyFrameCount, this.config.maxCatchUpFrames)
-      : maxFrames;
-
-    // Output frames in objectId order
-    const startObjectId = activeGroup.outputObjectId < 0 ? 0 : activeGroup.outputObjectId;
-    const deadlineInfo = this.groupDeadlines.get(activeGroupId);
-    let breakReason = '';
-
-    for (let objId = startObjectId; objId <= activeGroup.highestObjectId && result.length < effectiveMaxFrames; objId++) {
-      const frame = activeGroup.frames.get(objId);
-
-      if (!frame) {
-        // Gap in sequence
-        if (this.shouldWaitForMissingFrame(activeGroup, objId, deadlineInfo)) {
-          breakReason = `gap at objId=${objId}`;
+    const group = activeGroup;
+    const groupId = group.groupId;
+    this.missingFirst = -1;
+    // Walk the frames that exist (not the objectId range).
+    let expected = group.outputObjectId < 0 ? 0 : group.outputObjectId;
+    while (result.length < effectiveMax) {
+      const objId = this.buffer.nextObjectId(group, expected);
+      if (objId < 0) break;
+      if (objId > expected) {
+        if (this.shouldWaitForMissingFrame(group, expected)) {
           break;
         }
+        const skipped = objId - expected;
+        this.stats.skippedMissingFrames += skipped;
+        bufferStats.skippedMissingFrames += skipped;
+        // Reported only once a later object is actually released past it —
+        // until then the gap may still fill in.
+        if (this.missingFirst < 0) this.missingFirst = expected;
+        this.missingLast = objId - 1;
+      }
+      expected = objId + 1;
+
+      const frame = group.frames.get(objId)!;
+
+      // Spatial SVC drop, sticky for the rest of the group: layer S predicts
+      // from layer S in earlier time steps, so once one layer-S frame is gone
+      // every later one until the next keyframe is undecodable.
+      if (
+        frame.spatialLayerId !== 0 &&
+        frame.spatialLayerId >= this.config.svcSpatialCatchUpDropThreshold &&
+        (inCatchUp || this.spatialDropGroup === groupId)
+      ) {
+        this.spatialDropGroup = groupId;
+        this.spatialDrops++;
         this.stats.skippedMissingFrames++;
+        bufferStats.skippedMissingFrames++;
+        this.flushMissing(groupId, 'DeadlinePressure');
+        this.buffer.discardFrame(group, objId);
+        group.outputObjectId = objId + 1;
+        this.buffer.reportMissing(groupId, objId, objId, 'SvcLayer');
         continue;
       }
 
-      // Check jitter delay (bypass in catch-up mode)
-      if (!inCatchUpMode) {
-        const jitterRemaining = (frame.receivedAt + this.config.jitterDelay) - now;
-        if (jitterRemaining > 0) {
-          breakReason = `jitter delay (${jitterRemaining.toFixed(0)}ms remaining for objId=${objId})`;
+      // SVC-aware catch-up drop: a frame at or above the threshold layer has
+      // no dependents in the kept substream. Keyframes anchor the chain.
+      if (
+        inCatchUp &&
+        !frame.isKeyframe &&
+        frame.temporalLayerId !== 0 &&
+        frame.temporalLayerId >= this.config.svcCatchUpDropThreshold
+      ) {
+        this.stats.skippedMissingFrames++;
+        bufferStats.skippedMissingFrames++;
+        this.flushMissing(groupId, 'DeadlinePressure');
+        this.buffer.discardFrame(group, objId);
+        group.outputObjectId = objId + 1;
+        this.buffer.reportMissing(groupId, objId, objId, 'SvcLayer');
+        continue;
+      }
+
+      if (!inCatchUp && frame.receivedAt + this.jitterDelay > now) {
+        break;
+      }
+
+      let render = true;
+      if (frame.mediaTimeUs !== undefined && this.clock.role === 'slave') {
+        const decision = this.clock.check(frame.mediaTimeUs);
+        if (decision === 'hold') {
+          this.stats.syncHolds++;
           break;
+        }
+        if (decision === 'drop') {
+          this.stats.syncDrops++;
+          if (this.clock.dropAction === 'discard') {
+            this.flushMissing(groupId, 'DeadlinePressure');
+            this.buffer.discardFrame(group, objId);
+            group.outputObjectId = objId + 1;
+            this.buffer.reportMissing(groupId, objId, objId, 'SyncBehind');
+            continue;
+          }
+          render = false;
         }
       }
 
-      result.push(frame);
-      activeGroup.frames.delete(objId);
-      activeGroup.outputObjectId = objId + 1;
+      this.flushMissing(groupId, 'DeadlinePressure');
+      const taken = this.buffer.takeFrame(group, objId);
+      taken.shouldRender = render;
+      result.push(taken);
+      group.outputObjectId = objId + 1;
       this.stats.framesOutput++;
-
-      // Update latency stats
-      const latencyMs = now - frame.receivedAt;
-      this.updateLatencyStats(latencyMs);
+      this.updateLatencyStats(now - taken.receivedAt);
     }
 
-    // Log output status
-    this.logOutputStatus(result, activeGroup, breakReason, now);
+    if (inCatchUp && result.length > 1) {
+      this.markCatchUpBatch(result, group);
+    }
 
-    // Handle catch-up mode rendering
-    if (inCatchUpMode && result.length > 1) {
-      for (let i = 0; i < result.length - 1; i++) {
-        result[i].shouldRender = false;
-        this.stats.framesFlushed++;
+    if (this.clock.role === 'master') {
+      for (const f of result) {
+        if (f.mediaTimeUs !== undefined) this.clock.onReleased(f.mediaTimeUs);
       }
-      result[result.length - 1].shouldRender = true;
     }
 
-    // Check group completion
-    this.checkGroupCompletion(activeGroup);
-
+    this.checkGroupCompletion(group);
     return result;
   }
 
-  tick(nowMs: number): void {
-    // Check pending skip-to-latest
-    if (this.pendingSkipGroupId > 0 && this.config.skipToLatestGroup) {
-      this.executeSkipToLatest();
-    }
-
-    // Deadline checking happens in updateGroupStates() called from getReadyFrames()
-    // But we can also check here for proactive deadline handling
-    const activeGroupId = this.buffer.getActiveGroupId();
-    const deadlineInfo = this.groupDeadlines.get(activeGroupId);
-    const group = this.buffer.getGroup(activeGroupId);
-
-    if (deadlineInfo && group && nowMs > deadlineInfo.deadlineTime) {
-      this.handleExpiredDeadline(group, deadlineInfo, nowMs);
-    }
+  tick(_nowMs: number): void {
+    this.updateGroupStates();
   }
 
   getStats(): LivePolicyStats {
     return {
       ...this.stats,
       estimatedGopDuration: this.timingEstimator.getEstimatedGopDuration(),
+      jitterDelay: this.jitterDelay,
+      adaptiveJitter: this.jitterEstimator !== null,
+      jitterRfc3550Ms: this.jitterEstimator?.rfc3550JitterMs() ?? 0,
+      jitterQuantileMs: this.jitterEstimator?.quantileMs() ?? 0,
+      svcSpatialDrops: this.spatialDrops,
+      svcSpatialDropActive: this.buffer !== undefined && this.spatialDropGroup >= 0
+        && this.spatialDropGroup === this.buffer.getActiveGroupId(),
+      repairRate: this.buffer?.repairRate() ?? 0,
+      catchUpRepairBackoffs: this.repairBackoffs,
     };
   }
 
   reset(): void {
     this.stats = this.createInitialStats();
-    this.groupDeadlines.clear();
-    this.tickProvider.reset();
     this.timingEstimator.reset();
+    if (this.jitterEstimator) {
+      this.jitterEstimator.reset();
+      this.jitterDelay = this.boundedJitter(this.jitterEstimator.targetDelay());
+    }
     this.pendingSkipGroupId = -1;
     this.pendingSkipFrameCount = 0;
-    this.syncCounter = 0;
-    this.pollCount = 0;
-    this.emptyPollCount = 0;
+    this.spatialDropGroup = -1;
+    this.spatialDrops = 0;
+    this.repairBackoffs = 0;
+    this.sawRepair = false;
+  }
+
+  /**
+   * Position-dependent state only: GOP and network-jitter estimates
+   * describe the stream and the path, which a seek does not change.
+   */
+  onSeek(_groupId: number): void {
+    this.pendingSkipGroupId = -1;
+    this.pendingSkipFrameCount = 0;
+    this.spatialDropGroup = -1;
+  }
+
+  attachClock(binding: PlaybackClockBinding): boolean {
+    this.clock = binding;
+    return true;
+  }
+
+  targetDelayMs(): number {
+    return this.jitterDelay;
+  }
+
+  /** Effective per-frame jitter delay (ms, adaptive or fixed) */
+  getCurrentJitterDelay(): number {
+    return this.jitterDelay;
+  }
+
+  /** The adaptive jitter estimator, or null when adaptiveJitter is off */
+  getJitterEstimator(): JitterEstimator | null {
+    return this.jitterEstimator;
+  }
+
+  /** The GOP-duration estimator */
+  getTimingEstimator(): TimingEstimator {
+    return this.timingEstimator;
+  }
+
+  /** The sanitized configuration in effect */
+  getConfig(): Readonly<LiveReleasePolicyConfig> {
+    return this.config;
   }
 
   // ============================================================
   // Private implementation
   // ============================================================
 
-  private createGroupDeadline(groupId: number): void {
-    const tick = this.tickProvider.currentTick;
-    const now = performance.now();
+  /**
+   * An adaptive delay above the group deadline budget would expire every
+   * group before its frames became eligible; cap it at maxLatency.
+   */
+  private boundedJitter(delayMs: number): number {
+    return Math.min(delayMs, this.config.maxLatency);
+  }
 
-    const gopDurationMs = this.timingEstimator.getEstimatedGopDuration();
-    const deadlineMs = this.config.useLatencyDeadline
-      ? this.config.maxLatency
-      : gopDurationMs + this.config.maxLatency;
-    const deadlineTicks = this.tickProvider.msToTicks(deadlineMs);
+  private inRepairBackoff(now: number): boolean {
+    return this.sawRepair && this.config.repairCatchUpBackoff > 0
+      && now < this.lastRepairAt + this.config.repairCatchUpBackoff;
+  }
 
-    this.groupDeadlines.set(groupId, {
-      deadlineTick: tick + deadlineTicks,
-      deadlineTime: now + deadlineMs,
-      locTimestampBase: -1,
-      locTimescale: 1_000_000,
+  private flushMissing(groupId: number, reason: DropReason): void {
+    if (this.missingFirst >= 0) {
+      this.buffer.reportMissing(groupId, this.missingFirst, this.missingLast, reason);
+      this.missingFirst = -1;
+    }
+  }
+
+  /**
+   * Every catch-up frame still reaches the decoder (the reference chain
+   * stays intact); only one is rendered, newest first by preference:
+   * 1. non-discardable primary — what the publisher sent and considered important;
+   * 2. non-discardable repaired — reconstructed content may be lower fidelity;
+   * 3. the newest frame, so the user still sees progress.
+   */
+  private markCatchUpBatch(result: FrameEntry<T>[], group: GroupState<T>): void {
+    const groupId = group.groupId;
+    let finale = -1;
+    let repairedFinale = -1;
+    for (let i = result.length - 1; i >= 0 && finale < 0; i--) {
+      if (result[i].isDiscardable) continue;
+      if (result[i].source === 'primary') finale = i;
+      else if (repairedFinale < 0) repairedFinale = i;
+    }
+    if (finale < 0) finale = repairedFinale >= 0 ? repairedFinale : result.length - 1;
+    for (let i = 0; i < result.length; i++) {
+      result[i].shouldRender = i === finale;
+    }
+    const flushed = result.length - 1;
+    this.stats.framesFlushed += flushed;
+    this.buffer.getMutableStats().framesFlushed += flushed;
+    if (this.buffer.hasEventSink()) {
+      this.buffer.emit(makePlayoutEvent('CatchUp', {
+        groupId,
+        firstObjectId: result[0].objectId,
+        lastObjectId: result[result.length - 1].objectId,
+        count: result.length,
+        renditionBitrate: group.renditionBitrate,
+      }));
+    }
+    this.log('CATCH-UP', { groupId, frames: result.length });
+  }
+
+  private finishGroup(groupId: number): void {
+    this.buffer.completeGroup(groupId, 'finished');
+    this.stats.groupsCompleted++;
+  }
+
+  private skipGroup(groupId: number, detail: DropReason = 'None'): void {
+    this.buffer.completeGroup(groupId, 'skipped', detail);
+    this.stats.groupsSkipped++;
+  }
+
+  private updateGroupStates(): void {
+    const now = this.ticks.now();
+
+    if (this.pendingSkipGroupId >= 0 && this.config.skipToLatestGroup) {
+      this.executeSkipToLatest();
+    }
+
+    for (const gid of this.buffer.getSortedGroupIds()) {
+      const g = this.buffer.getGroup(gid)!;
+      if (g.status !== 'receiving' && g.status !== 'active') continue;
+      if (now > g.deadlineTime) {
+        const activeGroupId = this.buffer.getActiveGroupId();
+        if (gid === activeGroupId) {
+          this.handleExpiredActiveGroup(g, now);
+        } else if (gid < activeGroupId) {
+          this.buffer.completeGroup(gid, 'expired', 'DeadlinePressure');
+          this.stats.groupsExpired++;
+        }
+      }
+    }
+  }
+
+  private handleExpiredActiveGroup(group: GroupState<T>, now: number): void {
+    this.log('DEADLINE EXPIRED', {
+      groupId: group.groupId,
+      hasKeyframe: group.hasKeyframe,
+      outputObjectId: group.outputObjectId,
+      framesRemaining: group.frames.size,
+      endOfGroupReceived: group.endOfGroupReceived,
     });
 
-    this.stats.groupsReceived++;
-    this.log('NEW GROUP', { groupId, deadlineMs: deadlineMs.toFixed(0), activeGroupId: this.buffer.getActiveGroupId() });
+    if (group.endOfGroupReceived && group.frames.size === 0) {
+      this.finishGroup(group.groupId);
+      this.promoteNextGroup();
+      return;
+    }
+
+    const nextGroup = this.buffer.findNextKeyframeGroup(group.groupId);
+    if (nextGroup && nextGroup.frameCount >= 3 && group.frames.size === 0) {
+      this.skipGroup(group.groupId);
+      this.activate(nextGroup);
+      return;
+    }
+
+    if (
+      this.config.allowPartialGroupDecode &&
+      group.hasKeyframe &&
+      group.outputObjectId >= 0 &&
+      group.frames.size > 0
+    ) {
+      this.extendDeadline(group, now);
+      return;
+    }
+
+    if (this.config.skipOnlyToKeyframe && nextGroup) {
+      this.skipGroup(group.groupId);
+      this.activate(nextGroup);
+      return;
+    }
+
+    if (group.frames.size > 0 || !group.endOfGroupReceived) {
+      this.extendDeadline(group, now);
+    } else {
+      this.finishGroup(group.groupId);
+      this.promoteNextGroup();
+    }
+  }
+
+  private activate(group: GroupState<T>): void {
+    this.buffer.setActiveGroupId(group.groupId);
+    group.status = 'active';
+  }
+
+  private extendDeadline(group: GroupState<T>, now: number): void {
+    group.deadlineTime = now + this.config.deadlineExtension;
+    group.deadlineTick = this.ticks.currentTick + this.ticks.msToTicks(this.config.deadlineExtension);
+    this.stats.deadlinesExtended++;
+    this.buffer.getMutableStats().deadlinesExtended++;
+  }
+
+  private trackSkipToLatest(group: GroupState<T>): void {
+    if (!group.hasKeyframe) {
+      return;
+    }
+    if (this.pendingSkipGroupId < 0 || group.groupId > this.pendingSkipGroupId) {
+      this.pendingSkipGroupId = group.groupId;
+      this.pendingSkipFrameCount = 1;
+    } else if (group.groupId === this.pendingSkipGroupId) {
+      this.pendingSkipFrameCount++;
+    }
+    if (this.pendingSkipFrameCount >= this.config.skipGraceFrames) {
+      this.executeSkipToLatest();
+    }
   }
 
   private executeSkipToLatest(): void {
@@ -410,11 +756,11 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     if (!targetGroup || !targetGroup.hasKeyframe) {
       return;
     }
-
-    // Check if keyframe is past jitter delay
     const keyframe = targetGroup.frames.get(0);
-    if (!keyframe || keyframe.receivedAt + this.config.jitterDelay > performance.now()) {
-      this.log('SKIP DEFERRED (jitter)', { pendingSkipGroupId: this.pendingSkipGroupId });
+    if (!keyframe) {
+      return;
+    }
+    if (keyframe.receivedTick + this.ticks.msToTicks(this.jitterDelay) > this.ticks.currentTick) {
       return;
     }
 
@@ -424,232 +770,63 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
       frameCount: this.pendingSkipFrameCount,
     });
 
-    // Mark intermediate groups as skipped
     const activeGroupId = this.buffer.getActiveGroupId();
-    for (const [groupId, group] of this.buffer.getAllGroups()) {
-      if (groupId >= activeGroupId && groupId < this.pendingSkipGroupId) {
-        if (group.status === 'active' || group.status === 'receiving') {
-          this.buffer.completeGroup(groupId, 'skipped');
-          this.stats.groupsSkipped++;
-        }
+    for (const gid of this.buffer.getSortedGroupIds()) {
+      if (gid < activeGroupId) continue;
+      if (gid >= this.pendingSkipGroupId) break;
+      const g = this.buffer.getGroup(gid)!;
+      if (g.status === 'active' || g.status === 'receiving') {
+        this.skipGroup(gid, 'SkipToLatest');
       }
     }
-
-    // Switch to target
-    this.buffer.setActiveGroupId(this.pendingSkipGroupId);
-    targetGroup.status = 'active';
-
-    // Reset tracking
+    this.activate(targetGroup);
     this.pendingSkipGroupId = -1;
     this.pendingSkipFrameCount = 0;
-  }
-
-  private updateGroupStates(): void {
-    const now = performance.now();
-
-    // Check pending skip-to-latest
-    if (this.pendingSkipGroupId > 0 && this.config.skipToLatestGroup) {
-      this.executeSkipToLatest();
-    }
-
-    const activeGroupId = this.buffer.getActiveGroupId();
-
-    for (const [groupId, group] of this.buffer.getAllGroups()) {
-      if (group.status !== 'receiving' && group.status !== 'active') {
-        continue;
-      }
-
-      const deadlineInfo = this.groupDeadlines.get(groupId);
-      if (!deadlineInfo) continue;
-
-      if (now > deadlineInfo.deadlineTime) {
-        if (groupId === activeGroupId) {
-          this.handleExpiredDeadline(group, deadlineInfo, now);
-        } else if (groupId < activeGroupId) {
-          group.status = 'complete'; // Mark as expired equivalent
-          this.stats.groupsExpired++;
-        }
-      }
-    }
-  }
-
-  private handleExpiredDeadline(group: GroupState<T>, deadlineInfo: GroupDeadlineInfo, now: number): void {
-    this.log('DEADLINE EXPIRED', {
-      groupId: group.groupId,
-      hasKeyframe: group.hasKeyframe,
-      outputObjectId: group.outputObjectId,
-      framesRemaining: group.frames.size,
-      endOfGroupReceived: group.endOfGroupReceived,
-    });
-
-    // END_OF_GROUP received and no frames - complete
-    if (group.endOfGroupReceived && group.frames.size === 0) {
-      this.buffer.completeGroup(group.groupId, 'finished');
-      this.stats.groupsCompleted++;
-      this.promoteToNextGroup();
-      return;
-    }
-
-    // Check if next group has enough frames
-    const nextGroup = this.buffer.findNextKeyframeGroup(group.groupId);
-    if (nextGroup && nextGroup.frameCount >= 3 && group.frames.size === 0) {
-      this.log('SKIP TO NEXT (current empty, next has 3+ frames)', {
-        fromGroup: group.groupId,
-        toGroup: nextGroup.groupId,
-      });
-      this.buffer.completeGroup(group.groupId, 'skipped');
-      this.buffer.setActiveGroupId(nextGroup.groupId);
-      nextGroup.status = 'active';
-      this.stats.groupsSkipped++;
-      return;
-    }
-
-    // Partial group decode - extend deadline
-    if (this.config.allowPartialGroupDecode && group.hasKeyframe && group.outputObjectId >= 0 && group.frames.size > 0) {
-      this.extendDeadline(deadlineInfo, now, 'partial output');
-      return;
-    }
-
-    // Skip to next keyframe group
-    if (this.config.skipOnlyToKeyframe && nextGroup) {
-      this.log('SKIP ON DEADLINE', { fromGroup: group.groupId, toGroup: nextGroup.groupId });
-      this.buffer.completeGroup(group.groupId, 'skipped');
-      this.buffer.setActiveGroupId(nextGroup.groupId);
-      nextGroup.status = 'active';
-      this.stats.groupsSkipped++;
-      return;
-    }
-
-    // Extend deadline if frames remaining or no END_OF_GROUP
-    if (group.frames.size > 0 || !group.endOfGroupReceived) {
-      this.extendDeadline(deadlineInfo, now, 'waiting for frames/EOG');
-    } else {
-      this.buffer.completeGroup(group.groupId, 'finished');
-      this.stats.groupsCompleted++;
-      this.promoteToNextGroup();
-    }
-  }
-
-  private extendDeadline(deadlineInfo: GroupDeadlineInfo, now: number, reason: string): void {
-    deadlineInfo.deadlineTime = now + this.config.deadlineExtension;
-    deadlineInfo.deadlineTick = this.tickProvider.currentTick + this.tickProvider.msToTicks(this.config.deadlineExtension);
-    this.stats.deadlinesExtended++;
-    this.log('DEADLINE EXTENDED', { reason, extensionMs: this.config.deadlineExtension });
-  }
-
-  private countReadyFrames(group: GroupState<T>, now: number): number {
-    let count = 0;
-    const startObjectId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
-
-    for (let objId = startObjectId; objId <= group.highestObjectId; objId++) {
-      const frame = group.frames.get(objId);
-      if (!frame) break;
-      if (frame.receivedAt + this.config.jitterDelay <= now) {
-        count++;
-      } else {
-        break;
-      }
-    }
-
-    return count;
-  }
-
-  private shouldWaitForMissingFrame(_group: GroupState<T>, objectId: number, deadlineInfo?: GroupDeadlineInfo): boolean {
-    if (!deadlineInfo) return true;
-
-    const now = this.tickProvider.currentTick;
-    const timeUntilDeadline = deadlineInfo.deadlineTick - now;
-    const jitterTicks = this.tickProvider.msToTicks(this.config.jitterDelay);
-
-    // Plenty of time - wait
-    if (timeUntilDeadline > jitterTicks * 2) {
-      return true;
-    }
-
-    // Keyframe (objectId 0) - must wait
-    if (objectId === 0) {
-      return true;
-    }
-
-    // Under deadline pressure - skip
-    return false;
   }
 
   private checkGroupCompletion(group: GroupState<T>): void {
     if (group.frames.size > 0 || group.outputObjectId < 0) {
       return;
     }
-
-    const nextGroup = this.buffer.findNextKeyframeGroup(group.groupId);
-
+    const nextGroup = this.buffer.findNextKeyframeGroup(this.buffer.getActiveGroupId());
     if (group.endOfGroupReceived || nextGroup) {
-      this.buffer.completeGroup(group.groupId, 'finished');
-      this.stats.groupsCompleted++;
-      this.log('GROUP COMPLETED', {
-        groupId: group.groupId,
-        reason: group.endOfGroupReceived ? 'END_OF_GROUP' : 'next_group_ready',
-        nextGroupId: nextGroup?.groupId,
-      });
-
+      this.finishGroup(group.groupId);
       if (nextGroup) {
-        this.buffer.setActiveGroupId(nextGroup.groupId);
-        nextGroup.status = 'active';
+        this.activate(nextGroup);
       } else {
-        this.promoteToNextGroup();
+        this.promoteNextGroup();
       }
     }
+  }
+
+  private shouldWaitForMissingFrame(group: GroupState<T>, objectId: number): boolean {
+    const now = this.ticks.currentTick;
+    const timeUntilDeadline = group.deadlineTick > now ? group.deadlineTick - now : 0;
+    const jitterTicks = this.ticks.msToTicks(this.jitterDelay);
+
+    if (timeUntilDeadline > jitterTicks * 2) {
+      return true; // plenty of time
+    }
+    // A keyframe (objectId 0) is always waited for; otherwise skip under pressure.
+    return objectId === 0;
+  }
+
+  private countReadyFrames(group: GroupState<T>, now: number): number {
+    let count = 0;
+    let objId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
+    for (let frame = group.frames.get(objId); frame; frame = group.frames.get(++objId)) {
+      if (frame.receivedAt + this.jitterDelay > now) break;
+      count++;
+    }
+    return count;
   }
 
   private updateLatencyStats(latencyMs: number): void {
     if (latencyMs > this.stats.maxOutputLatency) {
       this.stats.maxOutputLatency = latencyMs;
     }
-
     const alpha = 0.1;
     this.stats.avgOutputLatency = (1 - alpha) * this.stats.avgOutputLatency + alpha * latencyMs;
-  }
-
-  private logNoActiveGroup(): void {
-    this.log('NO ACTIVE GROUP', {
-      activeGroupId: this.buffer.getActiveGroupId(),
-      groupCount: this.buffer.getGroupCount(),
-      groups: [...this.buffer.getAllGroups().entries()].map(([id, g]) => ({
-        id,
-        status: g.status,
-        frames: g.frameCount,
-        hasKeyframe: g.hasKeyframe,
-      })),
-    });
-  }
-
-  private logOutputStatus(result: FrameEntry<T>[], group: GroupState<T>, breakReason: string, now: number): void {
-    if (result.length === 0 && group.frameCount > 0) {
-      this.emptyPollCount++;
-      const deadlineInfo = this.groupDeadlines.get(group.groupId);
-      if (this.debug && this.emptyPollCount % 30 === 1) {
-        this.log('NO FRAMES READY', {
-          groupId: group.groupId,
-          reason: breakReason || 'unknown',
-          startObjectId: group.outputObjectId < 0 ? 0 : group.outputObjectId,
-          highestObjectId: group.highestObjectId,
-          framesInGroup: group.frameCount,
-          hasKeyframe: group.hasKeyframe,
-          deadlineIn: deadlineInfo ? (deadlineInfo.deadlineTime - now).toFixed(0) + 'ms' : 'unknown',
-        });
-      }
-    } else if (result.length > 0) {
-      this.emptyPollCount = 0;
-      if (this.debug && this.stats.framesOutput % 30 === 0) {
-        this.log('FRAMES OUTPUT', {
-          count: result.length,
-          groupId: group.groupId,
-          objIds: result.map(f => f.objectId).join(','),
-          avgLatencyMs: this.stats.avgOutputLatency.toFixed(1),
-          totalOutput: this.stats.framesOutput,
-          skipped: this.stats.groupsSkipped,
-        });
-      }
-    }
   }
 
   private createInitialStats(): LivePolicyStats {
@@ -669,6 +846,16 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
       estimatedGopDuration: this.config.estimatedGopDuration,
       avgOutputLatency: 0,
       maxOutputLatency: 0,
+      jitterDelay: this.config.jitterDelay,
+      adaptiveJitter: this.config.adaptiveJitter,
+      jitterRfc3550Ms: 0,
+      jitterQuantileMs: 0,
+      syncHolds: 0,
+      syncDrops: 0,
+      svcSpatialDrops: 0,
+      svcSpatialDropActive: false,
+      repairRate: 0,
+      catchUpRepairBackoffs: 0,
     };
   }
 }

@@ -13,37 +13,51 @@
  *
  * Heuristics:
  * - High arrival rate (>> realtime) → VOD behavior
- * - Regular intervals with jitter → Live behavior
  * - Out-of-order groups → VOD (parallel fetch)
- * - Sequential groups → Live (streaming)
+ * - Otherwise → Live (with jitter buffer; optionally adaptive)
+ *
+ * The embedded live / VOD branches are simplified versions of the concrete
+ * policies (no catch-up, no pacing). Port of Kairos
+ * `adaptive_release_policy.hpp`.
  *
  * NO GUARANTEES - this is best-effort when proper configuration is unavailable.
  */
 
 import { BaseReleasePolicy, type ReleasePolicyStats } from './release-policy.js';
-import type { FrameEntry, GroupState } from './playout-buffer.js';
+import type { FrameEntry, GroupState, PlayoutBuffer } from './playout-buffer.js';
+import type { TickProvider } from './tick-provider.js';
+import { JitterEstimator, type JitterEstimatorConfig } from './jitter-estimator.js';
 
 /**
  * Adaptive policy configuration
  */
 export interface AdaptiveReleasePolicyConfig {
-  /** Minimum frames to buffer before starting output (default: 5) */
+  /** Minimum frames to observe before choosing a mode (default: 5) */
   initialBufferFrames: number;
 
-  /** Observation window for pattern detection (frames) */
+  /** Observation window for pattern detection (frames, default 30) */
   observationWindow: number;
 
-  /** Threshold: if frames arrive this much faster than realtime, assume VOD */
+  /** If frames arrive this much faster than realtime, assume VOD (default 2) */
   vodArrivalRateThreshold: number;
 
-  /** Threshold: variance in inter-frame time that suggests live jitter */
+  /** Inter-frame interval stddev (ms) that suggests live jitter (default 50) */
   liveJitterVarianceThreshold: number;
 
-  /** Base jitter delay for live mode (ms) */
+  /** Number of out-of-order groups that forces VOD inference (default: 2) */
+  vodOutOfOrderGroupsThreshold: number;
+
+  /** Base jitter delay for live mode (ms, default 100; starting value when adaptive) */
   liveJitterDelayMs: number;
 
-  /** Max latency for live mode before considering skip (ms) */
+  /** Max latency for live mode before skipping gaps (ms, default 500) */
   liveMaxLatencyMs: number;
+
+  /** Let the live branch's jitter delay follow a JitterEstimator (default false) */
+  adaptiveJitter: boolean;
+
+  /** Estimator tuning used when adaptiveJitter is true (ms) */
+  jitterEstimator?: Partial<JitterEstimatorConfig>;
 
   /** Enable debug logging */
   debug: boolean;
@@ -57,35 +71,17 @@ export const DEFAULT_ADAPTIVE_POLICY_CONFIG: AdaptiveReleasePolicyConfig = {
   observationWindow: 30,
   vodArrivalRateThreshold: 2.0,  // 2x realtime = VOD
   liveJitterVarianceThreshold: 50,  // 50ms variance = live
+  vodOutOfOrderGroupsThreshold: 2,
   liveJitterDelayMs: 100,
   liveMaxLatencyMs: 500,
+  adaptiveJitter: false,
   debug: false,
 };
 
 /**
  * Detected content behavior mode
  */
-type DetectedMode = 'buffering' | 'vod' | 'live';
-
-/**
- * Arrival pattern observations
- */
-interface ArrivalObservations {
-  // Timing
-  frameArrivalTimes: number[];
-  interFrameDelays: number[];
-
-  // Group patterns
-  groupArrivalOrder: number[];
-  groupsOutOfOrder: number;
-
-  // Rate estimation
-  estimatedFramerate: number;
-  arrivalRateVsRealtime: number;  // >1 means faster than realtime
-
-  // Variance
-  interFrameVariance: number;
-}
+export type DetectedMode = 'buffering' | 'vod' | 'live';
 
 /**
  * Adaptive policy statistics
@@ -98,163 +94,189 @@ export interface AdaptivePolicyStats extends ReleasePolicyStats {
   estimatedFramerate: number;
   arrivalRateRatio: number;
   interFrameVariance: number;
+  groupsOutOfOrder: number;
+  jitterDelay: number;
 }
 
 /**
  * AdaptiveReleasePolicy - Self-tuning based on observed patterns
  *
- * Use when:
- * - No catalog available (can't read isLive)
- * - No explicit user configuration
- * - Testing/debugging unknown content
- *
  * @example
  * ```typescript
- * // Default policy when nothing else is specified
  * const buffer = new PlayoutBuffer(new AdaptiveReleasePolicy());
- *
- * // Policy will observe first N frames, then adapt behavior
- * buffer.addFrame(...);  // Observing...
- * buffer.addFrame(...);  // Observing...
- * // After observation window, switches to vod or live behavior
+ * // Observes the first frames, then switches to vod or live behavior
  * ```
  */
 export class AdaptiveReleasePolicy<T> extends BaseReleasePolicy<T> {
   readonly name = 'adaptive';
 
   private config: AdaptiveReleasePolicyConfig;
-  private stats: AdaptivePolicyStats;
-  private observations: ArrivalObservations;
+  private ticks!: TickProvider;
   private detectedMode: DetectedMode = 'buffering';
-  private lastGroupId = -1;
   private modeChangeCount = 0;
+  private framesObserved = 0;
+  private framesOutput = 0;
 
-  // Deadline tracking for live mode
-  private groupDeadlines: Map<number, number> = new Map(); // groupId -> deadline time
+  // Observation windows (bounded by observationWindow)
+  private arrivalTimes: number[] = [];
+  private interFrameDeltas: number[] = [];
+  private lastGroupSeen = -1;
+  private groupsOutOfOrder = 0;
+  private avgArrivalIntervalMs = 0;
+  private arrivalVarianceMs = 0;
+  private arrivalRateVsRealtime = 1;
+
+  // Live branch
+  private lastDeadlineGroupId = -1;
+  private groupDeadline = 0;
+  private readonly jitterEstimator: JitterEstimator | null = null;
+  private jitterDelay: number;
 
   constructor(config: Partial<AdaptiveReleasePolicyConfig> = {}) {
     super();
     this.config = { ...DEFAULT_ADAPTIVE_POLICY_CONFIG, ...config };
-    // Enable debug by default to trace issues
-    this.debug = this.config.debug || true;
-    this.stats = this.createInitialStats();
-    this.observations = this.createInitialObservations();
-    console.log('[AdaptiveReleasePolicy] Created - will auto-detect VOD vs Live from arrival patterns');
+    this.config.initialBufferFrames = Math.max(1, Math.floor(this.config.initialBufferFrames) || 1);
+    this.config.observationWindow = Math.max(
+      this.config.initialBufferFrames,
+      Math.floor(this.config.observationWindow) || DEFAULT_ADAPTIVE_POLICY_CONFIG.observationWindow,
+    );
+    this.debug = this.config.debug;
+    this.jitterDelay = Math.max(0, this.config.liveJitterDelayMs || 0);
+    if (this.config.adaptiveJitter) {
+      this.jitterEstimator = new JitterEstimator({
+        ...this.config.jitterEstimator,
+        initialDelay: this.config.liveJitterDelayMs,
+      });
+      this.jitterDelay = this.jitterEstimator.targetDelay();
+    }
+  }
+
+  initialize(buffer: PlayoutBuffer<T>): void {
+    super.initialize(buffer);
+    this.ticks = buffer.getTickProvider();
   }
 
   onFrameAdded(frame: FrameEntry<T>, group: GroupState<T>): void {
-    const now = performance.now();
-
-    // Record arrival time
-    this.observations.frameArrivalTimes.push(now);
-    if (this.observations.frameArrivalTimes.length > this.config.observationWindow) {
-      this.observations.frameArrivalTimes.shift();
+    const now = this.ticks.now();
+    this.recordArrival(now);
+    if (this.jitterEstimator && frame.mediaTimeUs !== undefined && frame.source === 'primary') {
+      this.jitterEstimator.observe(frame.receivedAt, frame.mediaTimeUs);
+      this.jitterDelay = this.jitterEstimator.targetDelay();
     }
+    this.trackGroupOrder(group.groupId);
+    this.framesObserved++;
 
-    // Calculate inter-frame delay
-    const arrivalTimes = this.observations.frameArrivalTimes;
-    if (arrivalTimes.length >= 2) {
-      const delay = arrivalTimes[arrivalTimes.length - 1] - arrivalTimes[arrivalTimes.length - 2];
-      this.observations.interFrameDelays.push(delay);
-      if (this.observations.interFrameDelays.length > this.config.observationWindow) {
-        this.observations.interFrameDelays.shift();
+    // Switch active to a lower-id group when it arrives late (parallel
+    // QUIC streams or out-of-order fetch).
+    const activeGroupId = this.buffer.getActiveGroupId();
+    if (activeGroupId >= 0 && group.groupId < activeGroupId) {
+      const oldActive = this.buffer.getGroup(activeGroupId);
+      if (oldActive && oldActive.status === 'active') {
+        oldActive.status = 'receiving';
       }
-    }
-
-    // Track group order
-    if (frame.groupId !== this.lastGroupId) {
-      this.observations.groupArrivalOrder.push(frame.groupId);
-      if (this.observations.groupArrivalOrder.length > this.config.observationWindow) {
-        this.observations.groupArrivalOrder.shift();
-      }
-
-      // Check if out of order
-      if (this.lastGroupId >= 0 && frame.groupId < this.lastGroupId) {
-        this.observations.groupsOutOfOrder++;
-      }
-      this.lastGroupId = Math.max(this.lastGroupId, frame.groupId);
-    }
-
-    this.stats.framesObserved++;
-
-    // Set up deadline for live mode
-    if (!this.groupDeadlines.has(frame.groupId)) {
-      this.groupDeadlines.set(frame.groupId, now + this.config.liveMaxLatencyMs);
-    }
-
-    // Activate first group
-    if (this.buffer.getActiveGroupId() < 0) {
-      this.buffer.setActiveGroupId(frame.groupId);
+      this.buffer.setActiveGroupId(group.groupId);
       group.status = 'active';
     }
 
-    // After observation window, analyze and adapt
-    if (this.detectedMode === 'buffering' && this.stats.framesObserved >= this.config.initialBufferFrames) {
+    if (this.lastDeadlineGroupId !== group.groupId) {
+      this.groupDeadline = now + this.config.liveMaxLatencyMs;
+      this.lastDeadlineGroupId = group.groupId;
+    }
+
+    if (this.detectedMode === 'buffering' && this.framesObserved >= this.config.initialBufferFrames) {
+      this.analyzeAndAdapt();
+    } else if (this.detectedMode !== 'buffering' && this.framesObserved % 60 === 0) {
+      // Occasional re-evaluation keeps the mode responsive if the stream
+      // character changes mid-flight (e.g. live → DVR seek).
       this.analyzeAndAdapt();
     }
   }
 
   onEndOfGroup(groupId: number, group: GroupState<T>): void {
-    if (groupId === this.buffer.getActiveGroupId() && group.frames.size === 0) {
+    if (groupId === this.buffer.getActiveGroupId() && group.frames.size === 0 && group.outputObjectId >= 0) {
       this.buffer.completeGroup(groupId, 'finished');
-      this.promoteToNextGroup();
+      this.promoteNextGroup();
     }
   }
 
   getReadyFrames(maxFrames: number): FrameEntry<T>[] {
-    // Periodically re-evaluate mode
-    if (this.stats.framesObserved % 60 === 0 && this.detectedMode !== 'buffering') {
-      this.analyzeAndAdapt();
-    }
-
-    // Dispatch to appropriate behavior
+    let result: FrameEntry<T>[];
     switch (this.detectedMode) {
       case 'buffering':
-        return this.getBufferingFrames(maxFrames);
+        if (this.framesObserved < this.config.initialBufferFrames) return [];
+        this.analyzeAndAdapt();
+        if (this.detectedMode === 'buffering') return [];
+        return this.getReadyFrames(maxFrames);
       case 'vod':
-        return this.getVodFrames(maxFrames);
+        result = this.getVodFrames(maxFrames);
+        break;
       case 'live':
-        return this.getLiveFrames(maxFrames);
+        result = this.getLiveFrames(maxFrames);
+        break;
     }
+    this.framesOutput += result.length;
+    return result;
   }
 
-  tick(nowMs: number): void {
-    // In live mode, check deadlines
-    if (this.detectedMode === 'live') {
-      const activeGroupId = this.buffer.getActiveGroupId();
-      const deadline = this.groupDeadlines.get(activeGroupId);
-      const group = this.buffer.getGroup(activeGroupId);
-
-      if (deadline && group && nowMs > deadline && group.frames.size === 0) {
-        // Deadline expired, try to move to next group
-        const nextGroup = this.buffer.findNextKeyframeGroup(activeGroupId);
-        if (nextGroup) {
-          this.buffer.completeGroup(activeGroupId, 'skipped');
-          this.buffer.setActiveGroupId(nextGroup.groupId);
-          nextGroup.status = 'active';
-        }
+  tick(_nowMs: number): void {
+    if (this.detectedMode !== 'live' || this.lastDeadlineGroupId < 0) return;
+    if (this.ticks.now() <= this.groupDeadline) return;
+    const g = this.buffer.getGroup(this.buffer.getActiveGroupId());
+    if (g && g.frames.size === 0) {
+      const next = this.buffer.findNextKeyframeGroup(g.groupId);
+      if (next) {
+        this.buffer.completeGroup(g.groupId, 'skipped', 'DeadlinePressure');
+        this.buffer.setActiveGroupId(next.groupId);
+        next.status = 'active';
       }
     }
   }
 
   getStats(): AdaptivePolicyStats {
     return {
-      ...this.stats,
+      policyName: this.name,
       detectedMode: this.detectedMode,
+      framesObserved: this.framesObserved,
+      framesOutput: this.framesOutput,
       modeChanges: this.modeChangeCount,
-      estimatedFramerate: this.observations.estimatedFramerate,
-      arrivalRateRatio: this.observations.arrivalRateVsRealtime,
-      interFrameVariance: this.observations.interFrameVariance,
+      estimatedFramerate: this.avgArrivalIntervalMs > 0 ? 1000 / this.avgArrivalIntervalMs : 0,
+      arrivalRateRatio: this.arrivalRateVsRealtime,
+      interFrameVariance: this.arrivalVarianceMs,
+      groupsOutOfOrder: this.groupsOutOfOrder,
+      jitterDelay: this.jitterDelay,
     };
   }
 
   reset(): void {
-    this.stats = this.createInitialStats();
-    this.observations = this.createInitialObservations();
     this.detectedMode = 'buffering';
-    this.lastGroupId = -1;
     this.modeChangeCount = 0;
-    this.groupDeadlines.clear();
+    this.framesObserved = 0;
+    this.framesOutput = 0;
+    this.arrivalTimes = [];
+    this.interFrameDeltas = [];
+    this.lastGroupSeen = -1;
+    this.groupsOutOfOrder = 0;
+    this.lastDeadlineGroupId = -1;
+    this.avgArrivalIntervalMs = 0;
+    this.arrivalVarianceMs = 0;
+    this.arrivalRateVsRealtime = 1;
+    if (this.jitterEstimator) {
+      this.jitterEstimator.reset();
+      this.jitterDelay = this.jitterEstimator.targetDelay();
+    }
+  }
+
+  /**
+   * Keep the detected mode and arrival statistics (the stream type does not
+   * change on seek); restart the per-group deadline.
+   */
+  onSeek(_groupId: number): void {
+    this.lastDeadlineGroupId = -1;
+    this.lastGroupSeen = -1;
+  }
+
+  targetDelayMs(): number {
+    return this.detectedMode === 'live' ? this.jitterDelay : 0;
   }
 
   /** Get the currently detected mode */
@@ -263,202 +285,141 @@ export class AdaptiveReleasePolicy<T> extends BaseReleasePolicy<T> {
   }
 
   // ============================================================
-  // Mode-specific frame retrieval
+  // Observation
   // ============================================================
 
-  private getBufferingFrames(maxFrames: number): FrameEntry<T>[] {
-    // In buffering mode, wait for enough frames
-    const activeGroupId = this.buffer.getActiveGroupId();
-    const group = this.buffer.getGroup(activeGroupId);
-
-    if (!group || group.frameCount < this.config.initialBufferFrames) {
-      return [];
+  private recordArrival(now: number): void {
+    const window = this.config.observationWindow;
+    if (this.arrivalTimes.length > 0) {
+      this.interFrameDeltas.push(now - this.arrivalTimes[this.arrivalTimes.length - 1]);
+      if (this.interFrameDeltas.length > window) this.interFrameDeltas.shift();
     }
-
-    // Have enough frames, analyze and switch mode
-    this.analyzeAndAdapt();
-    return this.getReadyFrames(maxFrames);
+    this.arrivalTimes.push(now);
+    if (this.arrivalTimes.length > window) this.arrivalTimes.shift();
   }
 
-  private getVodFrames(maxFrames: number): FrameEntry<T>[] {
-    // VOD: Sequential output, no jitter delay, wait for gaps
-    const activeGroupId = this.buffer.getActiveGroupId();
-    const group = this.buffer.getGroup(activeGroupId);
-
-    if (!group || group.status !== 'active') {
-      if (!this.promoteToNextGroup()) {
-        return [];
-      }
-      return this.getVodFrames(maxFrames);
+  private trackGroupOrder(groupId: number): void {
+    if (this.lastGroupSeen >= 0 && groupId < this.lastGroupSeen) {
+      this.groupsOutOfOrder++;
     }
-
-    const result: FrameEntry<T>[] = [];
-    const startObjectId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
-
-    for (let objId = startObjectId; objId <= group.highestObjectId && result.length < maxFrames; objId++) {
-      const frame = group.frames.get(objId);
-      if (!frame) {
-        break; // Gap - wait (VOD behavior)
-      }
-
-      result.push(frame);
-      group.frames.delete(objId);
-      group.outputObjectId = objId + 1;
-      this.stats.framesOutput++;
+    if (groupId > this.lastGroupSeen) {
+      this.lastGroupSeen = groupId;
     }
-
-    // Check group completion
-    if (group.frames.size === 0 && group.outputObjectId > 0) {
-      const nextGroup = this.buffer.findNextKeyframeGroup(group.groupId);
-      if (group.endOfGroupReceived || nextGroup) {
-        this.buffer.completeGroup(group.groupId, 'finished');
-        if (nextGroup) {
-          this.buffer.setActiveGroupId(nextGroup.groupId);
-          nextGroup.status = 'active';
-        }
-      }
-    }
-
-    return result;
   }
-
-  private getLiveFrames(maxFrames: number): FrameEntry<T>[] {
-    // Live: Jitter delay, can skip gaps under pressure
-    const activeGroupId = this.buffer.getActiveGroupId();
-    const group = this.buffer.getGroup(activeGroupId);
-
-    if (!group || group.status !== 'active') {
-      if (!this.promoteToNextGroup()) {
-        return [];
-      }
-      return this.getLiveFrames(maxFrames);
-    }
-
-    const now = performance.now();
-    const result: FrameEntry<T>[] = [];
-    const startObjectId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
-    const deadline = this.groupDeadlines.get(activeGroupId) ?? (now + this.config.liveMaxLatencyMs);
-    const underPressure = now > deadline - this.config.liveJitterDelayMs;
-
-    for (let objId = startObjectId; objId <= group.highestObjectId && result.length < maxFrames; objId++) {
-      const frame = group.frames.get(objId);
-
-      if (!frame) {
-        if (underPressure && objId > 0) {
-          continue; // Skip gap under pressure (unless keyframe)
-        }
-        break; // Wait for gap
-      }
-
-      // Check jitter delay
-      const jitterRemaining = (frame.receivedAt + this.config.liveJitterDelayMs) - now;
-      if (jitterRemaining > 0 && !underPressure) {
-        break;
-      }
-
-      result.push(frame);
-      group.frames.delete(objId);
-      group.outputObjectId = objId + 1;
-      this.stats.framesOutput++;
-    }
-
-    // Check group completion
-    if (group.frames.size === 0 && group.outputObjectId > 0) {
-      const nextGroup = this.buffer.findNextKeyframeGroup(group.groupId);
-      if (group.endOfGroupReceived || nextGroup) {
-        this.buffer.completeGroup(group.groupId, 'finished');
-        if (nextGroup) {
-          this.buffer.setActiveGroupId(nextGroup.groupId);
-          nextGroup.status = 'active';
-        }
-      }
-    }
-
-    return result;
-  }
-
-  // ============================================================
-  // Pattern analysis
-  // ============================================================
 
   private analyzeAndAdapt(): void {
-    this.updateObservationMetrics();
+    const deltas = this.interFrameDeltas;
+    if (deltas.length < 2) {
+      return;
+    }
+    let sum = 0;
+    for (const d of deltas) sum += d;
+    const avg = sum / deltas.length;
+    this.avgArrivalIntervalMs = avg;
+    let varianceSum = 0;
+    for (const d of deltas) varianceSum += (d - avg) * (d - avg);
+    this.arrivalVarianceMs = Math.sqrt(varianceSum / deltas.length);
 
-    const previousMode = this.detectedMode;
+    // How long we observed vs how long realtime playback of these frames
+    // would take at the stream's own average interval.
+    const n = this.arrivalTimes.length;
+    const arrivalSpanMs = this.arrivalTimes[n - 1] - this.arrivalTimes[0];
+    const realtimeSpanMs = avg * (n - 1);
+    this.arrivalRateVsRealtime = arrivalSpanMs > 0 ? realtimeSpanMs / arrivalSpanMs : 1;
 
-    // Decision logic
-    if (this.observations.arrivalRateVsRealtime > this.config.vodArrivalRateThreshold) {
-      // Frames arriving much faster than realtime → VOD
+    const previous = this.detectedMode;
+    if (this.arrivalRateVsRealtime > this.config.vodArrivalRateThreshold) {
       this.detectedMode = 'vod';
-    } else if (this.observations.interFrameVariance > this.config.liveJitterVarianceThreshold) {
-      // High variance in arrival times → Live with jitter
-      this.detectedMode = 'live';
-    } else if (this.observations.groupsOutOfOrder > 2) {
-      // Groups arriving out of order → Likely VOD parallel fetch
+    } else if (this.groupsOutOfOrder >= this.config.vodOutOfOrderGroupsThreshold) {
       this.detectedMode = 'vod';
     } else {
-      // Default to live (safer - has jitter buffer)
+      // High variance → live with jitter; otherwise live is the safe default.
       this.detectedMode = 'live';
     }
 
-    if (previousMode !== this.detectedMode) {
+    if (previous !== this.detectedMode) {
       this.modeChangeCount++;
+      this.lastDeadlineGroupId = -1;
       this.log('MODE CHANGED', {
-        from: previousMode,
+        from: previous,
         to: this.detectedMode,
-        arrivalRate: this.observations.arrivalRateVsRealtime.toFixed(2),
-        variance: this.observations.interFrameVariance.toFixed(1),
-        outOfOrder: this.observations.groupsOutOfOrder,
+        arrivalRate: this.arrivalRateVsRealtime.toFixed(2),
+        variance: this.arrivalVarianceMs.toFixed(1),
+        outOfOrder: this.groupsOutOfOrder,
       });
     }
   }
 
-  private updateObservationMetrics(): void {
-    const delays = this.observations.interFrameDelays;
+  // ============================================================
+  // Mode-specific frame retrieval
+  // ============================================================
 
-    if (delays.length < 2) {
-      return;
+  private activeGroupOrPromote(): GroupState<T> | undefined {
+    let g = this.buffer.getGroup(this.buffer.getActiveGroupId());
+    if (!g || g.status !== 'active') {
+      this.promoteNextGroup();
+      g = this.buffer.getGroup(this.buffer.getActiveGroupId());
+      if (!g || g.status !== 'active') return undefined;
     }
-
-    // Calculate average inter-frame delay
-    const avgDelay = delays.reduce((a, b) => a + b, 0) / delays.length;
-
-    // Estimate framerate
-    this.observations.estimatedFramerate = avgDelay > 0 ? 1000 / avgDelay : 30;
-
-    // Calculate expected delay for realtime (assume 30fps if unknown)
-    const expectedDelay = 1000 / Math.max(this.observations.estimatedFramerate, 1);
-
-    // Arrival rate vs realtime (< 1 means slower, > 1 means faster)
-    this.observations.arrivalRateVsRealtime = avgDelay > 0 ? expectedDelay / avgDelay : 1;
-
-    // Calculate variance
-    const squaredDiffs = delays.map(d => Math.pow(d - avgDelay, 2));
-    this.observations.interFrameVariance = Math.sqrt(squaredDiffs.reduce((a, b) => a + b, 0) / delays.length);
+    return g;
   }
 
-  private createInitialStats(): AdaptivePolicyStats {
-    return {
-      policyName: this.name,
-      detectedMode: 'buffering',
-      framesObserved: 0,
-      framesOutput: 0,
-      modeChanges: 0,
-      estimatedFramerate: 0,
-      arrivalRateRatio: 1,
-      interFrameVariance: 0,
-    };
+  /** VOD: sequential output, no jitter delay, wait for gaps */
+  private getVodFrames(maxFrames: number): FrameEntry<T>[] {
+    const result: FrameEntry<T>[] = [];
+    const g = this.activeGroupOrPromote();
+    if (!g) return result;
+    let objId = g.outputObjectId < 0 ? 0 : g.outputObjectId;
+    while (result.length < maxFrames && g.frames.has(objId)) {
+      result.push(this.buffer.takeFrame(g, objId));
+      g.outputObjectId = ++objId;
+    }
+    this.checkGroupCompletion(g);
+    return result;
   }
 
-  private createInitialObservations(): ArrivalObservations {
-    return {
-      frameArrivalTimes: [],
-      interFrameDelays: [],
-      groupArrivalOrder: [],
-      groupsOutOfOrder: 0,
-      estimatedFramerate: 30,
-      arrivalRateVsRealtime: 1,
-      interFrameVariance: 0,
-    };
+  /** Live: jitter delay; under deadline pressure, skip missing non-keyframes */
+  private getLiveFrames(maxFrames: number): FrameEntry<T>[] {
+    const result: FrameEntry<T>[] = [];
+    const g = this.activeGroupOrPromote();
+    if (!g) return result;
+
+    const now = this.ticks.now();
+    const underPressure = now > this.groupDeadline - this.jitterDelay;
+    let missFirst = -1;
+    let missLast = -1;
+    let expected = g.outputObjectId < 0 ? 0 : g.outputObjectId;
+    while (result.length < maxFrames) {
+      const oid = this.buffer.nextObjectId(g, expected);
+      if (oid < 0) break;
+      if (oid > expected) {
+        if (!underPressure || expected === 0) break;
+        // Skip the whole missing span at once
+        if (missFirst < 0) missFirst = expected;
+        missLast = oid - 1;
+      }
+      expected = oid + 1;
+      const frame = g.frames.get(oid)!;
+      if (frame.receivedAt + this.jitterDelay > now && !underPressure) {
+        break;
+      }
+      if (missFirst >= 0) {
+        this.buffer.reportMissing(g.groupId, missFirst, missLast, 'DeadlinePressure');
+        missFirst = -1;
+      }
+      result.push(this.buffer.takeFrame(g, oid));
+      g.outputObjectId = oid + 1;
+    }
+    this.checkGroupCompletion(g);
+    return result;
+  }
+
+  private checkGroupCompletion(group: GroupState<T>): void {
+    if (group.frames.size === 0 && group.outputObjectId >= 0) {
+      if (group.endOfGroupReceived || this.buffer.findNextGroup(group.groupId) !== null) {
+        this.buffer.completeGroup(group.groupId, 'finished');
+        this.promoteNextGroup();
+      }
+    }
   }
 }
