@@ -360,4 +360,29 @@ describe('Layer dependency - track pairs', () => {
     s1.pull();
     expect(s1.count('GroupDropped', 'ReferenceLost')).toBe(1);
   });
+
+  it('adaptive: a final gap followed by a dependency hold is reported once', () => {
+    const s1 = new Harness(
+      new AdaptiveReleasePolicy<Payload>({ initialBufferFrames: 3, vodOutOfOrderGroupsThreshold: 0 }), // force the VOD branch
+      { subgroupsPerGroup: 1 },
+    );
+    const progress = new LayerProgress();
+    expect(s1.buf.dependOn(progress, EVERY)).toBe(true);
+    for (const o of [0, 1, 3, 4]) {
+      expect(s1.buf.addFrame({
+        groupId: 0, objectId: o, data: new Uint8Array([1]), isKeyframe: o === 0, locTimestamp: o * 33_000, subgroupId: 0,
+      })).toBe(true);
+    }
+    progress.onReleased(0, true, 0);
+    progress.onReleased(0, false, 33_000); // S0 through t=33ms: frame 3 must wait
+    s1.advance(100);
+    s1.pull();
+    expect(s1.policy.getDetectedMode()).toBe('vod');
+    s1.pull();
+    s1.pull();
+    expect(s1.count('ObjectsMissing')).toBe(1);
+    progress.onReleased(0, false, 200_000);
+    expect(oids(s1.pull())).toEqual([3, 4]);
+    expect(s1.count('ObjectsMissing')).toBe(1);
+  });
 });

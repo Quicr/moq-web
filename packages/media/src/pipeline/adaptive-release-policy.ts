@@ -381,6 +381,8 @@ export class AdaptiveReleasePolicy<T> extends BaseReleasePolicy<T> {
         }
         this.buffer.reportMissing(g.groupId, startObj, oid - 1, 'TransportUnavailable');
         startObj = oid;
+        // Past the gap for good, even if the frame after it is held.
+        g.outputObjectId = startObj;
       }
       if (!this.dependencyAllows(g, g.frames.get(oid)!)) break;
       result.push(this.buffer.takeFrame(g, oid));
