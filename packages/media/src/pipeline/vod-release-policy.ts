@@ -9,7 +9,14 @@
  * - No time pressure: wait for missing frames (indefinitely for pure VOD;
  *   up to `maxWaitTimeMs` for DVR over a relay cache that may have evicted
  *   objects, after which the object or the rest of its group is abandoned
- *   according to `gapSkipMode`)
+ *   according to `gapSkipMode`). A gap proven final by the subgroup
+ *   frontiers (FrameInput.subgroupId) is skipped at once per `gapSkipMode`,
+ *   since it can never fill; skipping one a subgroup may still fill, or one
+ *   a reset subgroup may have carried, also drops the frames that predict
+ *   from it (`ReferenceLost`).
+ * - Cross-track layer dependencies (`PlayoutBuffer.dependOn`): frames are
+ *   held for the reference layer (not an underrun), and a group whose
+ *   reference is lost is abandoned (`ReferenceLost`)
  * - Sequential output: frames in (groupId, objectId) order, groups strictly
  *   in sequence (groupId + 1), starting from the first keyframe seen
  * - Pre-buffering (`minBufferFrames`) and opt-in rebuffering on underrun
@@ -30,7 +37,7 @@ import { BaseReleasePolicy, type ReleasePolicyStats } from './release-policy.js'
 import { isTerminalStatus, type FrameEntry, type GroupState, type PlayoutBuffer } from './playout-buffer.js';
 import { PlaybackClockBinding, type SharedPlaybackClock } from './shared-playback-clock.js';
 import type { TickProvider } from './tick-provider.js';
-import { makePlayoutEvent } from './playout-events.js';
+import { makePlayoutEvent, type DropReason } from './playout-events.js';
 
 /**
  * What to abandon when a VOD wait times out
@@ -174,6 +181,15 @@ export interface VodPolicyStats extends ReleasePolicyStats {
   /** Underruns that re-entered pre-buffering */
   rebuffers: number;
 
+  /** Gaps skipped at once because every subgroup passed them (Kairos `gaps_final_skipped`) */
+  gapsFinalSkipped: number;
+
+  /** Walks stopped to wait for the reference layer (Kairos `dependency_holds`) */
+  dependencyHolds: number;
+
+  /** Groups abandoned because the reference layer lost them (Kairos `dependency_lost_groups`) */
+  dependencyLostGroups: number;
+
   /** Current phase */
   phase: VodPolicyPhase;
 }
@@ -226,6 +242,13 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
   private clock = PlaybackClockBinding.none();
   private legacySyncClock: SharedPlaybackClock | null = null;
   private syncHeld = false;
+
+  // Keyframe-mode dependency: group already cleared by the reference (-1 = none)
+  private dependencyReadyGroup = -1;
+  // Reference-loss layer drop: the group under it (-1 = none) and the
+  // lowest temporal layer dropped
+  private layerDropGroup = -1;
+  private layerDropFrom = 0;
 
   constructor(config: Partial<VodReleasePolicyConfig> = {}) {
     super();
@@ -383,6 +406,8 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
     this.lastFrameReleaseTime = 0;
     this.fpsWindowStart = 0;
     this.fpsWindowFrames = 0;
+    this.dependencyReadyGroup = -1;
+    this.layerDropGroup = -1;
     // Legacy: reset the clock set with setSyncClock (A/V sync after seek)
     this.legacySyncClock?.reset();
   }
@@ -399,6 +424,8 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
     this.phaseBeforePause = 'buffering';
     this.lastFrameReleaseTime = 0;
     this.clearWait();
+    this.dependencyReadyGroup = -1;
+    this.layerDropGroup = -1;
   }
 
   targetDelayMs(): number {
@@ -475,21 +502,65 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
       const oid = this.buffer.nextObjectId(g, expected);
       if (oid < 0) break;
       if (oid > expected) {
-        if (!this.waitTimedOut(g.groupId, expected, now)) {
+        // Every subgroup has passed the gap or ended: it never fills.
+        const gap = this.buffer.gapVerdict(g, oid - 1);
+        const final = gap.state === 'final';
+        if (!final && !this.waitTimedOut(g.groupId, expected, now)) {
           return false; // VOD: wait for the missing frame(s)
         }
-        this.stats.waitTimeouts++;
         this.clearWait();
-        if (this.config.gapSkipMode === 'group') {
-          this.abandonGroup(g);
+        if (final) {
+          this.stats.gapsFinalSkipped++;
+        } else {
+          this.stats.waitTimeouts++;
+        }
+        const reason: DropReason = final ? 'TransportUnavailable' : 'WaitTimeout';
+        // Skipping objects still in flight, or ones a reset subgroup may
+        // have carried, can remove a frame others predict from.
+        const referenceLoss = gap.state === 'pending' || gap.mayBeLost;
+        // A keyframe that never arrives leaves nothing decodable.
+        if (this.config.gapSkipMode === 'group' || (final && expected === 0)
+          || (referenceLoss && gap.minLayer === 0)) {
+          this.abandonGroup(g, referenceLoss && this.config.gapSkipMode === 'object' ? 'ReferenceLost' : reason);
           return true;
         }
-        this.buffer.reportMissing(g.groupId, expected, oid - 1, 'WaitTimeout');
+        if (referenceLoss) {
+          this.startLayerDrop(g.groupId, gap.minLayer);
+        }
+        this.buffer.reportMissing(g.groupId, expected, oid - 1, reason);
         g.outputObjectId = oid;
       }
       expected = oid + 1;
 
       const frame = g.frames.get(oid)!;
+
+      if (this.layerDropGroup === g.groupId) {
+        if (frame.isKeyframe || frame.temporalLayerId < this.layerDropFrom) {
+          this.layerDropGroup = -1;
+        } else {
+          this.buffer.discardFrame(g, oid);
+          g.outputObjectId = oid + 1;
+          this.buffer.reportMissing(g.groupId, oid, oid, 'ReferenceLost');
+          continue;
+        }
+      }
+
+      if (this.buffer.hasLayerDependency() && this.dependencyReadyGroup !== g.groupId) {
+        const dep = this.buffer.dependencyVerdict(g.groupId, frame.mediaTimeUs);
+        if (dep === 'wait') {
+          this.stats.dependencyHolds++;
+          this.syncHeld = true; // held by the reference layer, not starved
+          return false;
+        }
+        if (dep === 'lost') {
+          this.stats.dependencyLostGroups++;
+          this.abandonGroup(g, 'ReferenceLost');
+          return true;
+        }
+        if (this.buffer.layerDependencyMode() === 'keyframe') {
+          this.dependencyReadyGroup = g.groupId;
+        }
+      }
       let render = true;
       if (frame.mediaTimeUs !== undefined && this.clock.role === 'slave') {
         const decision = this.clock.check(frame.mediaTimeUs);
@@ -539,9 +610,17 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
     this.waitObjectId = -1;
   }
 
+  private startLayerDrop(groupId: number, fromLayer: number): void {
+    if (this.layerDropGroup !== groupId || fromLayer < this.layerDropFrom) {
+      this.layerDropFrom = fromLayer;
+    }
+    this.layerDropGroup = groupId;
+  }
+
   /** Abandon the rest of `g` and resume at a decodable point */
-  private abandonGroup(g: GroupState<T>): void {
-    this.buffer.completeGroup(g.groupId, 'skipped', 'WaitTimeout');
+  private abandonGroup(g: GroupState<T>, reason: DropReason): void {
+    this.buffer.completeGroup(g.groupId, 'skipped', reason);
+    if (this.layerDropGroup === g.groupId) this.layerDropGroup = -1;
     if (this.checkEnded(g.groupId)) {
       return;
     }
@@ -706,6 +785,9 @@ export class VodReleasePolicy<T> extends BaseReleasePolicy<T> {
       framesDroppedSync: 0,
       waitTimeouts: 0,
       rebuffers: 0,
+      gapsFinalSkipped: 0,
+      dependencyHolds: 0,
+      dependencyLostGroups: 0,
       phase: 'buffering',
     };
   }

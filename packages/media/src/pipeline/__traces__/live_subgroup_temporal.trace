@@ -1,0 +1,47 @@
+# L1T3 with one subgroup per temporal layer: T0 {0,4,8} on sg 0, T1 {2,6}
+# on sg 1, T2 {1,3,5,7} on sg 2. Group 0: T1 object 6 is late on its own
+# stream (sg 1 has only reached object 2), so it is waited for while sg 0
+# and sg 2 run ahead, and released in order once it lands. Group 1: the
+# same object is late again, and deadline pressure forces the policy past
+# it; T2 object 7 predicts from it and is dropped (ReferenceLost), T0
+# object 8 does not and is released. Group 2: sg 1 is reset, so object 6
+# is final and possibly lost: object 7 is dropped at once, without
+# waiting for the deadline.
+policy live
+config profile=Interactive maxLatency=500 catchUp=0 subgroups=3
+t 0   add g=0 o=0 key sg=0
+t 0   add g=0 o=1 tl=2 sg=2
+t 0   add g=0 o=2 tl=1 sg=1
+t 0   add g=0 o=3 tl=2 sg=2
+t 0   add g=0 o=4 sg=0
+t 0   add g=0 o=5 tl=2 sg=2
+t 0   add g=0 o=7 tl=2 sg=2
+t 0   add g=0 o=8 sg=0
+t 40  pull expect=0:0,0:1,0:2,0:3,0:4,0:5
+t 40  add g=0 o=6 tl=1 sg=1
+t 80  pull expect=0:6,0:7,0:8
+t 80  expect-events ObjectsMissing=0
+t 80  eog g=0
+t 100 add g=1 o=0 key sg=0
+t 100 add g=1 o=1 tl=2 sg=2
+t 100 add g=1 o=2 tl=1 sg=1
+t 100 add g=1 o=3 tl=2 sg=2
+t 100 add g=1 o=4 sg=0
+t 100 add g=1 o=5 tl=2 sg=2
+t 100 add g=1 o=7 tl=2 sg=2
+t 100 add g=1 o=8 sg=0
+t 140 pull expect=1:0,1:1,1:2,1:3,1:4,1:5
+t 560 pull expect=1:8
+t 560 expect-events ObjectsMissing:DeadlinePressure=1 ObjectsMissing:ReferenceLost=1
+t 560 eog g=1
+t 600 add g=2 o=0 key sg=0
+t 600 add g=2 o=1 tl=2 sg=2
+t 600 add g=2 o=2 tl=1 sg=1
+t 600 add g=2 o=3 tl=2 sg=2
+t 600 add g=2 o=4 sg=0
+t 600 add g=2 o=5 tl=2 sg=2
+t 600 add g=2 o=7 tl=2 sg=2
+t 600 add g=2 o=8 sg=0
+t 600 sgreset g=2 sg=1
+t 640 pull expect=2:0,2:1,2:2,2:3,2:4,2:5,2:8
+t 640 expect-events ObjectsMissing:TransportUnavailable=1 ObjectsMissing:ReferenceLost=2

@@ -28,7 +28,10 @@
  *   has no TS counterpart and is omitted.
  * - Fuzz: std::mt19937_64 → a deterministic mulberry32; "rng()" 64-bit
  *   values → a mix of large safe and unsafe / invalid numbers. Seeds per
- *   policy kept at 12 with 3000 steps as in Kairos.
+ *   policy kept at 12 with 3000 steps as in Kairos. Subgroup ids are drawn
+ *   like Kairos (mostly 0..3, sometimes "64-bit", here a hostile number);
+ *   the cross-track LayerProgress links use a 53-bit safe id where Kairos
+ *   draws a raw 64-bit one.
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -50,6 +53,7 @@ import { AdaptiveReleasePolicy } from './adaptive-release-policy';
 import { JitterEstimator, validateJitterEstimatorConfig } from './jitter-estimator';
 import { DeliveryMonitor } from './delivery-monitor';
 import { PlaybackClockBinding, SharedPlaybackClock } from './shared-playback-clock';
+import { LayerProgress } from './layer-dependency';
 import {
   audioConfigFromCatalog,
   createPlayoutBufferFromCatalog,
@@ -509,7 +513,15 @@ describe('Hardening - randomized fuzz', () => {
       let released = 0;
       for (let seed = 1; seed <= 12; seed++) {
         const where = `kind=${kind} seed=${seed}`;
-        const h = new Harness(makePolicy(kind), { ...ROOMY, maxGroups, maxBufferedBytes });
+        const h = new Harness(makePolicy(kind), { ...ROOMY, maxGroups, maxBufferedBytes, subgroupsPerGroup: seed % 4 });
+        // Cross-track layer links in both directions: this track publishes,
+        // and depends on a reference driven at random.
+        const published = new LayerProgress();
+        const reference = new LayerProgress();
+        h.buf.publishProgress(published);
+        if (seed % 2 === 0) {
+          expect(h.buf.dependOn(reference, seed % 4 === 0 ? 'every-frame' : 'keyframe')).toBe(true);
+        }
         const clock = new SharedPlaybackClock(1);
         if (seed % 3 === 0) h.buf.attachClock(PlaybackClockBinding.master(clock.asMaster()));
         if (seed % 3 === 1) h.buf.attachClock(PlaybackClockBinding.slave(clock.asSlave()));
@@ -561,6 +573,7 @@ describe('Hardening - randomized fuzz', () => {
               temporalLayerId: pick(4),
               spatialLayerId: pick(3),
               source: pick(10) === 0 ? 'repair' : 'primary',
+              subgroupId: pick(3) === 0 ? undefined : pick(4) === 0 ? hostile() : pick(4),
               renditionBitrate: pick(20) === 0 ? big() : undefined,
               receivedAt: stamp,
             });
@@ -574,6 +587,22 @@ describe('Hardening - randomized fuzz', () => {
             h.buf.tick();
           } else if (op < 72) {
             h.buf.reportDownstreamQueue(pick(10));
+          } else if (op < 75) {
+            const sg = pick(4) === 0 ? hostile() : pick(4);
+            if (pick(2)) {
+              h.buf.markSubgroupComplete(pick(60), sg);
+            } else {
+              h.buf.markSubgroupReset(pick(60), sg);
+            }
+          } else if (op < 78) {
+            const g = pick(8) === 0 ? big() : pick(60);
+            switch (pick(5)) {
+              case 0: reference.onReleased(g, pick(2) === 0, pick(60_000_000)); break;
+              case 1: reference.onObjectsMissing(g); break;
+              case 2: reference.onGroupFinished(g); break;
+              case 3: reference.onGroupDropped(g); break;
+              default: reference.onSeek(g); break;
+            }
           } else {
             h.advance(pick(40));
             clock.updateMasterTime(pick(60_000));
@@ -598,6 +627,46 @@ describe('Hardening - randomized fuzz', () => {
       }
       // Sanity (not in Kairos): the streams actually exercise release.
       expect(released, `kind=${kind}`).toBeGreaterThan(0);
+    }
+  });
+
+  it('subgroup-aware gaps never release out of order or after a group is dropped', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const h = new Harness(live(), { ...ROOMY, subgroupsPerGroup: 3 });
+      const rng = mulberry32(seed);
+      const last = new Map<number, number>();
+      const dropped = new Set<number>();
+      for (let step = 0; step < 2000; step++) {
+        const op = rng() % 10;
+        if (op < 6) {
+          const gid = rng() % 6;
+          const oid = rng() % 30;
+          // A pruned group id would be a new group; keep ids unique.
+          if (dropped.has(gid)) continue;
+          const layer = oid % 4 === 0 ? 0 : oid % 2 === 0 ? 1 : 2;
+          h.buf.addFrame({
+            groupId: gid, objectId: oid, data: new Uint8Array([gid]),
+            isKeyframe: oid === 0, temporalLayerId: layer, subgroupId: layer,
+          });
+        } else if (op === 6) {
+          h.buf.markSubgroupReset(rng() % 6, rng() % 3);
+        } else {
+          h.advance(rng() % 30);
+          for (const f of h.pull()) {
+            const gid = f.data[0];
+            if (dropped.has(gid)) expect.fail(`seed=${seed} step=${step}: released from dropped group ${gid}`);
+            const prev = last.get(gid);
+            if (prev !== undefined && !(f.objectId > prev)) {
+              expect.fail(`seed=${seed} step=${step}: group ${gid} released ${f.objectId} after ${prev}`);
+            }
+            last.set(gid, f.objectId);
+          }
+          for (const e of h.events) {
+            if (e.kind === 'GroupDropped') dropped.add(e.groupId);
+          }
+          h.events.length = 0;
+        }
+      }
     }
   });
 

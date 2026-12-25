@@ -24,7 +24,8 @@
  */
 
 import { BaseReleasePolicy, type ReleasePolicyStats } from './release-policy.js';
-import type { FrameEntry, GroupState, PlayoutBuffer } from './playout-buffer.js';
+import { isTerminalStatus, type FrameEntry, type GroupState, type PlayoutBuffer } from './playout-buffer.js';
+import type { DropReason } from './playout-events.js';
 import type { TickProvider } from './tick-provider.js';
 import { JitterEstimator, type JitterEstimatorConfig } from './jitter-estimator.js';
 
@@ -364,15 +365,27 @@ export class AdaptiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     return g;
   }
 
-  /** VOD: sequential output, no jitter delay, wait for gaps */
+  /** VOD: sequential output, no jitter delay, wait for gaps (unless final) */
   private getVodFrames(maxFrames: number): FrameEntry<T>[] {
     const result: FrameEntry<T>[] = [];
     const g = this.activeGroupOrPromote();
     if (!g) return result;
-    let objId = g.outputObjectId < 0 ? 0 : g.outputObjectId;
-    while (result.length < maxFrames && g.frames.has(objId)) {
-      result.push(this.buffer.takeFrame(g, objId));
-      g.outputObjectId = ++objId;
+    let startObj = g.outputObjectId < 0 ? 0 : g.outputObjectId;
+    while (result.length < maxFrames) {
+      const oid = this.buffer.nextObjectId(g, startObj);
+      if (oid < 0) break;
+      if (oid !== startObj) {
+        // Wait for the gap unless every subgroup has passed it.
+        if (!this.skippableGap(g, startObj, oid)) {
+          break;
+        }
+        this.buffer.reportMissing(g.groupId, startObj, oid - 1, 'TransportUnavailable');
+        startObj = oid;
+      }
+      if (!this.dependencyAllows(g, g.frames.get(oid)!)) break;
+      result.push(this.buffer.takeFrame(g, oid));
+      g.outputObjectId = startObj + 1;
+      ++startObj;
     }
     this.checkGroupCompletion(g);
     return result;
@@ -388,23 +401,30 @@ export class AdaptiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     const underPressure = now > this.groupDeadline - this.jitterDelay;
     let missFirst = -1;
     let missLast = -1;
+    let missReason: DropReason = 'DeadlinePressure';
     let expected = g.outputObjectId < 0 ? 0 : g.outputObjectId;
     while (result.length < maxFrames) {
       const oid = this.buffer.nextObjectId(g, expected);
       if (oid < 0) break;
       if (oid > expected) {
-        if (!underPressure || expected === 0) break;
-        // Skip the whole missing span at once
+        const final = this.skippableGap(g, expected, oid);
+        if (!final && (!underPressure || expected === 0)) break;
+        // Skip the whole missing span at once under pressure, or at once
+        // when no subgroup can still deliver it
         if (missFirst < 0) missFirst = expected;
         missLast = oid - 1;
+        missReason = final ? 'TransportUnavailable' : 'DeadlinePressure';
       }
       expected = oid + 1;
       const frame = g.frames.get(oid)!;
       if (frame.receivedAt + this.jitterDelay > now && !underPressure) {
         break;
       }
+      if (!this.dependencyAllows(g, frame)) {
+        break;
+      }
       if (missFirst >= 0) {
-        this.buffer.reportMissing(g.groupId, missFirst, missLast, 'DeadlinePressure');
+        this.buffer.reportMissing(g.groupId, missFirst, missLast, missReason);
         missFirst = -1;
       }
       result.push(this.buffer.takeFrame(g, oid));
@@ -414,7 +434,40 @@ export class AdaptiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     return result;
   }
 
+  /**
+   * A gap [from, to) that never fills and held nothing anything predicts
+   * from (never a missing keyframe). Other gaps keep the timing rules; this
+   * policy has no layer-drop machinery.
+   */
+  private skippableGap(g: GroupState<T>, from: number, to: number): boolean {
+    if (from === 0) return false;
+    const v = this.buffer.gapVerdict(g, to - 1);
+    return v.state === 'final' && !v.mayBeLost;
+  }
+
+  /**
+   * Cross-track layer gate. @returns false to stop the walk: the frame is
+   * held for its reference layer, or its group was abandoned.
+   */
+  private dependencyAllows(g: GroupState<T>, f: FrameEntry<T>): boolean {
+    if (!this.buffer.hasLayerDependency()) {
+      return true;
+    }
+    const dep = this.buffer.dependencyVerdict(g.groupId, f.mediaTimeUs);
+    if (dep === 'ready') {
+      return true;
+    }
+    if (dep === 'lost') {
+      this.buffer.completeGroup(g.groupId, 'skipped', 'ReferenceLost');
+      this.promoteNextGroup();
+    }
+    return false;
+  }
+
   private checkGroupCompletion(group: GroupState<T>): void {
+    if (isTerminalStatus(group.status)) {
+      return; // abandoned during the walk
+    }
     if (group.frames.size === 0 && group.outputObjectId >= 0) {
       if (group.endOfGroupReceived || this.buffer.findNextGroup(group.groupId) !== null) {
         this.buffer.completeGroup(group.groupId, 'finished');

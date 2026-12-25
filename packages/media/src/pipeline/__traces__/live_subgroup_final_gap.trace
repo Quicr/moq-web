@@ -1,0 +1,22 @@
+# One subgroup (QUIC stream) per group, delivered in order. Object 2 of
+# group 0 is missing but the stream already delivered object 3, so object
+# 2 was never published: the gap is skipped as soon as object 3 is due,
+# without waiting for deadline pressure. Group 1's keyframe is missing the
+# same way, so group 1 is abandoned at once and playout resyncs on group 2.
+policy live
+config profile=Interactive maxLatency=500 catchUp=0 subgroups=1
+t 0   add g=0 o=0 key sg=0
+t 0   add g=0 o=1 sg=0
+t 0   add g=0 o=3 sg=0
+t 40  pull expect=0:0,0:1,0:3
+t 40  expect-events ObjectsMissing:TransportUnavailable=1
+t 40  expect-stat skippedMissingFrames=1
+t 50  eog g=0
+t 50  add g=1 o=1 sg=0
+t 50  add g=1 o=2 sg=0
+t 50  add g=2 o=0 key sg=0
+t 50  add g=2 o=1 sg=0
+t 90  pull expect=-
+t 90  expect-events GroupDropped:ReferenceLost=1
+t 90  expect-active g=2
+t 90  pull expect=2:0,2:1

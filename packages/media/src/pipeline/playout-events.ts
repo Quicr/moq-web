@@ -69,7 +69,7 @@ export type DropReason =
   | 'KeyframeResync'
   /** Aggressive skip-to-latest-group fired */
   | 'SkipToLatest'
-  /** Caller invoked skipGroup() (relay / publisher NACK) */
+  /** Never delivered: skipGroup() (relay / publisher NACK), or every subgroup passed or ended without it */
   | 'TransportUnavailable'
   /** SVC temporal-layer drop during catch-up */
   | 'SvcLayer'
@@ -94,7 +94,9 @@ export type DropReason =
   /** groupId / objectId outside the accepted range */
   | 'InvalidInput'
   /** Too many live (non-terminal) groups tracked */
-  | 'GroupLimit';
+  | 'GroupLimit'
+  /** A frame this one predicts from will never be decoded */
+  | 'ReferenceLost';
 
 /** Every event kind, in Kairos enum order */
 export const PLAYOUT_EVENT_KINDS: readonly PlayoutEventKind[] = [
@@ -129,6 +131,7 @@ export const DROP_REASONS: readonly DropReason[] = [
   'Concealed',
   'InvalidInput',
   'GroupLimit',
+  'ReferenceLost',
 ];
 
 /**

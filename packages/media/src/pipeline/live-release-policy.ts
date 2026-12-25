@@ -20,6 +20,14 @@
  * - Repair awareness: catch-up backs off after an FEC / retransmission
  *   repair, and the catch-up finale prefers a primary frame
  * - Playback-clock binding (master advances, slave holds / drops)
+ * - Subgroup-aware gaps: with FrameInput.subgroupId, a gap every subgroup
+ *   (QUIC stream) has passed is skipped at once; a gap a subgroup may still
+ *   fill is waited for, and if the deadline forces skipping it, frames that
+ *   may predict from it are dropped too (`ReferenceLost`) instead of
+ *   reaching the decoder.
+ * - Cross-track layer dependencies: a track that dependOn()s a reference
+ *   layer holds frames until the reference is released and abandons the
+ *   group if it never will be.
  *
  * Used when catalog.track.isLive === true or explicitly configured.
  */
@@ -250,6 +258,16 @@ export interface LivePolicyStats extends ReleasePolicyStats {
   repairRate: number;
   /** Catch-ups suppressed by the repair backoff */
   catchUpRepairBackoffs: number;
+  /** Gaps skipped at once because every subgroup passed them (Kairos `gaps_final_skipped`) */
+  gapsFinalSkipped: number;
+  /** Pending gaps skipped under deadline pressure (Kairos `gaps_forced_pending`) */
+  gapsForcedPending: number;
+  /** Frames dropped because a frame they predict from is gone (Kairos `reference_lost_drops`) */
+  referenceLostDrops: number;
+  /** Walks stopped to wait for the reference layer (Kairos `dependency_holds`) */
+  dependencyHolds: number;
+  /** Groups abandoned because the reference layer lost them (Kairos `dependency_lost_groups`) */
+  dependencyLostGroups: number;
 }
 
 /**
@@ -280,9 +298,22 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
   private sawRepair = false;
   private repairBackoffs = 0;
 
+  // Reference-loss layer drop: the group under it (-1 = none) and the
+  // lowest temporal layer dropped
+  private layerDropGroup = -1;
+  private layerDropFrom = 0;
+  // Keyframe-mode dependency: group already cleared by the reference (-1 = none)
+  private dependencyReadyGroup = -1;
+  private finalGapSkips = 0;
+  private forcedGapSkips = 0;
+  private referenceLostDrops = 0;
+  private dependencyHolds = 0;
+  private dependencyLosses = 0;
+
   // Reusable scratch for coalescing skipped objectIds (no per-call allocation)
   private missingFirst = -1;
   private missingLast = -1;
+  private missingReason: DropReason = 'DeadlinePressure';
 
   /**
    * @param config - Policy configuration
@@ -409,14 +440,46 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     const group = activeGroup;
     const groupId = group.groupId;
     this.missingFirst = -1;
+    let abandoned = false;
     // Walk the frames that exist (not the objectId range).
     let expected = group.outputObjectId < 0 ? 0 : group.outputObjectId;
     while (result.length < effectiveMax) {
       const objId = this.buffer.nextObjectId(group, expected);
       if (objId < 0) break;
       if (objId > expected) {
-        if (this.shouldWaitForMissingFrame(group, expected)) {
+        // The whole gap [expected, objId) is final iff its last object is:
+        // subgroup frontiers only rule out lower ids.
+        const gap = this.buffer.gapVerdict(group, objId - 1);
+        if (gap.state === 'final' && expected === 0) {
+          // The keyframe will never arrive: nothing in the group can
+          // decode, so stop waiting for it now.
+          this.abandonActiveGroup(group, 'ReferenceLost');
+          abandoned = true;
           break;
+        }
+        let referenceLoss = false;
+        if (gap.state === 'final') {
+          this.finalGapSkips++;
+          referenceLoss = gap.mayBeLost;
+        } else {
+          if (this.shouldWaitForMissingFrame(group, expected)) {
+            break;
+          }
+          if (gap.state === 'pending') {
+            this.forcedGapSkips++; // skipping objects still in flight
+            referenceLoss = true;
+          }
+        }
+        if (referenceLoss) {
+          // A missing base-layer frame is referenced by the rest of the
+          // group; a missing layer-L frame by frames at layers >= L until
+          // the next frame below L (a temporal switch-up point).
+          if (gap.minLayer === 0) {
+            this.abandonActiveGroup(group, 'ReferenceLost');
+            abandoned = true;
+            break;
+          }
+          this.startLayerDrop(groupId, gap.minLayer);
         }
         const skipped = objId - expected;
         this.stats.skippedMissingFrames += skipped;
@@ -425,10 +488,26 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
         // until then the gap may still fill in.
         if (this.missingFirst < 0) this.missingFirst = expected;
         this.missingLast = objId - 1;
+        this.missingReason = gap.state === 'final' ? 'TransportUnavailable' : 'DeadlinePressure';
       }
       expected = objId + 1;
 
       const frame = group.frames.get(objId)!;
+
+      if (this.layerDropGroup === groupId) {
+        if (frame.isKeyframe || frame.temporalLayerId < this.layerDropFrom) {
+          this.layerDropGroup = -1; // predicts only from intact layers
+        } else {
+          this.referenceLostDrops++;
+          this.stats.skippedMissingFrames++;
+          bufferStats.skippedMissingFrames++;
+          this.flushMissing(groupId);
+          this.buffer.discardFrame(group, objId);
+          group.outputObjectId = objId + 1;
+          this.buffer.reportMissing(groupId, objId, objId, 'ReferenceLost');
+          continue;
+        }
+      }
 
       // Spatial SVC drop, sticky for the rest of the group: layer S predicts
       // from layer S in earlier time steps, so once one layer-S frame is gone
@@ -442,7 +521,7 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
         this.spatialDrops++;
         this.stats.skippedMissingFrames++;
         bufferStats.skippedMissingFrames++;
-        this.flushMissing(groupId, 'DeadlinePressure');
+        this.flushMissing(groupId);
         this.buffer.discardFrame(group, objId);
         group.outputObjectId = objId + 1;
         this.buffer.reportMissing(groupId, objId, objId, 'SvcLayer');
@@ -459,7 +538,7 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
       ) {
         this.stats.skippedMissingFrames++;
         bufferStats.skippedMissingFrames++;
-        this.flushMissing(groupId, 'DeadlinePressure');
+        this.flushMissing(groupId);
         this.buffer.discardFrame(group, objId);
         group.outputObjectId = objId + 1;
         this.buffer.reportMissing(groupId, objId, objId, 'SvcLayer');
@@ -468,6 +547,23 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
 
       if (!inCatchUp && frame.receivedAt + this.jitterDelay > now) {
         break;
+      }
+
+      if (this.buffer.hasLayerDependency() && this.dependencyReadyGroup !== groupId) {
+        const dep = this.buffer.dependencyVerdict(groupId, frame.mediaTimeUs);
+        if (dep === 'wait') {
+          this.dependencyHolds++;
+          break;
+        }
+        if (dep === 'lost') {
+          this.dependencyLosses++;
+          this.abandonActiveGroup(group, 'ReferenceLost');
+          abandoned = true;
+          break;
+        }
+        if (this.buffer.layerDependencyMode() === 'keyframe') {
+          this.dependencyReadyGroup = groupId; // one keyframe covers the group
+        }
       }
 
       let render = true;
@@ -480,7 +576,7 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
         if (decision === 'drop') {
           this.stats.syncDrops++;
           if (this.clock.dropAction === 'discard') {
-            this.flushMissing(groupId, 'DeadlinePressure');
+            this.flushMissing(groupId);
             this.buffer.discardFrame(group, objId);
             group.outputObjectId = objId + 1;
             this.buffer.reportMissing(groupId, objId, objId, 'SyncBehind');
@@ -490,7 +586,7 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
         }
       }
 
-      this.flushMissing(groupId, 'DeadlinePressure');
+      this.flushMissing(groupId);
       const taken = this.buffer.takeFrame(group, objId);
       taken.shouldRender = render;
       result.push(taken);
@@ -509,7 +605,9 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
       }
     }
 
-    this.checkGroupCompletion(group);
+    if (!abandoned) {
+      this.checkGroupCompletion(group);
+    }
     return result;
   }
 
@@ -530,6 +628,11 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
         && this.spatialDropGroup === this.buffer.getActiveGroupId(),
       repairRate: this.buffer?.repairRate() ?? 0,
       catchUpRepairBackoffs: this.repairBackoffs,
+      gapsFinalSkipped: this.finalGapSkips,
+      gapsForcedPending: this.forcedGapSkips,
+      referenceLostDrops: this.referenceLostDrops,
+      dependencyHolds: this.dependencyHolds,
+      dependencyLostGroups: this.dependencyLosses,
     };
   }
 
@@ -546,6 +649,13 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     this.spatialDrops = 0;
     this.repairBackoffs = 0;
     this.sawRepair = false;
+    this.layerDropGroup = -1;
+    this.dependencyReadyGroup = -1;
+    this.finalGapSkips = 0;
+    this.forcedGapSkips = 0;
+    this.referenceLostDrops = 0;
+    this.dependencyHolds = 0;
+    this.dependencyLosses = 0;
   }
 
   /**
@@ -556,6 +666,8 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
     this.pendingSkipGroupId = -1;
     this.pendingSkipFrameCount = 0;
     this.spatialDropGroup = -1;
+    this.layerDropGroup = -1;
+    this.dependencyReadyGroup = -1;
   }
 
   attachClock(binding: PlaybackClockBinding): boolean {
@@ -604,10 +716,33 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
       && now < this.lastRepairAt + this.config.repairCatchUpBackoff;
   }
 
-  private flushMissing(groupId: number, reason: DropReason): void {
+  /** Report the pending missing run with the reason of its latest gap */
+  private flushMissing(groupId: number): void {
     if (this.missingFirst >= 0) {
-      this.buffer.reportMissing(groupId, this.missingFirst, this.missingLast, reason);
+      this.buffer.reportMissing(groupId, this.missingFirst, this.missingLast, this.missingReason);
       this.missingFirst = -1;
+    }
+  }
+
+  private startLayerDrop(groupId: number, fromLayer: number): void {
+    if (this.layerDropGroup !== groupId || fromLayer < this.layerDropFrom) {
+      this.layerDropFrom = fromLayer; // widen, never narrow, within a group
+    }
+    this.layerDropGroup = groupId;
+  }
+
+  /**
+   * Abandon the active group because what it predicts from is gone, and
+   * move to the next group that can start decoding.
+   */
+  private abandonActiveGroup(group: GroupState<T>, reason: DropReason): void {
+    this.skipGroup(group.groupId, reason);
+    if (this.layerDropGroup === group.groupId) this.layerDropGroup = -1;
+    const next = this.buffer.findNextKeyframeGroup(group.groupId);
+    if (next) {
+      this.activate(next);
+    } else {
+      this.promoteNextGroup();
     }
   }
 
@@ -813,10 +948,16 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
 
   private countReadyFrames(group: GroupState<T>, now: number): number {
     let count = 0;
-    let objId = group.outputObjectId < 0 ? 0 : group.outputObjectId;
-    for (let frame = group.frames.get(objId); frame; frame = group.frames.get(++objId)) {
-      if (frame.receivedAt + this.jitterDelay > now) break;
+    let expected = group.outputObjectId < 0 ? 0 : group.outputObjectId;
+    for (let oid = this.buffer.nextObjectId(group, expected); oid >= 0; oid = this.buffer.nextObjectId(group, expected)) {
+      // Count across gaps every subgroup has passed (they never fill), but
+      // never across a missing keyframe.
+      if (oid !== expected && (expected === 0 || this.buffer.gapVerdict(group, oid - 1).state !== 'final')) {
+        break;
+      }
+      if (group.frames.get(oid)!.receivedAt + this.jitterDelay > now) break;
       count++;
+      expected = oid + 1;
     }
     return count;
   }
@@ -856,6 +997,11 @@ export class LiveReleasePolicy<T> extends BaseReleasePolicy<T> {
       svcSpatialDropActive: false,
       repairRate: 0,
       catchUpRepairBackoffs: 0,
+      gapsFinalSkipped: 0,
+      gapsForcedPending: 0,
+      referenceLostDrops: 0,
+      dependencyHolds: 0,
+      dependencyLostGroups: 0,
     };
   }
 }

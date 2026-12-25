@@ -128,6 +128,8 @@ export {
   normalizeToMicros,
   isTerminalStatus,
   repairRate,
+  validatePlayoutBufferConfig,
+  playoutBufferConfigError,
 } from './pipeline/playout-buffer.js';
 export type {
   FrameEntry,
@@ -140,6 +142,12 @@ export type {
   PlayoutStats,
   PlayoutBufferConfig,
 } from './pipeline/playout-buffer.js';
+
+// Subgroup-aware gap finality and cross-track spatial-layer dependencies
+export { SubgroupTracker, MAX_SUBGROUPS_PER_GROUP } from './pipeline/subgroup-tracker.js';
+export type { GapState, GapVerdict } from './pipeline/subgroup-tracker.js';
+export { LayerProgress } from './pipeline/layer-dependency.js';
+export type { LayerDependencyMode, DependencyVerdict } from './pipeline/layer-dependency.js';
 
 // Structured playout events and buffer health
 export { PLAYOUT_EVENT_KINDS, DROP_REASONS, makePlayoutEvent } from './pipeline/playout-events.js';

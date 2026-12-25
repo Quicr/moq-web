@@ -29,6 +29,8 @@ import {
   type PlayoutEvent,
   type PlayoutEventSink,
 } from './playout-events.js';
+import { MAX_SUBGROUPS_PER_GROUP, SubgroupTracker, isValidSubgroupId, type GapVerdict } from './subgroup-tracker.js';
+import type { DependencyVerdict, LayerDependencyMode, LayerProgress } from './layer-dependency.js';
 
 // ============================================================
 // Input bounds (every ingress value comes from the network)
@@ -143,7 +145,11 @@ export interface FrameEntry<T> {
   /** SVC temporal layer (0 = base) */
   temporalLayerId: number;
 
-  /** SVC spatial layer (0 = base, informational) */
+  /**
+   * SVC spatial layer (0 = base). Used by the sticky spatial catch-up drop
+   * when several spatial layers share one track; when each spatial layer is
+   * its own track, link the tracks with LayerProgress instead.
+   */
   spatialLayerId: number;
 
   /** Provenance marker */
@@ -205,6 +211,9 @@ export interface GroupState<T> {
 
   /** Rendition bitrate (bits/s) from the group's first hinted frame */
   renditionBitrate?: number;
+
+  /** Delivery frontier per subgroup (FrameInput.subgroupId) */
+  subgroups: SubgroupTracker;
 }
 
 /**
@@ -257,6 +266,20 @@ export interface FrameInput<T> {
 
   /** SVC spatial layer (optional, default 0) */
   spatialLayerId?: number;
+
+  /**
+   * MoQT subgroup the object arrived on (optional)
+   *
+   * A subgroup maps 1:1 to a QUIC stream, and QUIC delivers a stream in
+   * order. When set, the buffer tracks how far each subgroup of the group
+   * has delivered, which lets policies tell a gap that can still fill (some
+   * open subgroup has not yet passed it) from one that never will.
+   * Single-quality and simulcast tracks have one subgroup per group; SVC
+   * tracks typically carry one temporal layer per subgroup. Leave unset for
+   * datagram delivery, where no ordering holds. A value that is not a
+   * non-negative safe integer is ignored (treated as unset).
+   */
+  subgroupId?: number;
 
   /** Provenance (optional, default 'primary') */
   source?: FrameSource;
@@ -400,6 +423,21 @@ export interface PlayoutBufferConfig<T = unknown> {
   /** Catalog timescale, used when a frame carries no locTimescale */
   catalogTimescale?: number;
 
+  /**
+   * MoQT subgroups per group, when the publisher's layout is known
+   * (0 = unknown, the default; Kairos `TimingConfig::subgroupsPerGroup`)
+   *
+   * 1 for single-quality and simulcast tracks; the number of temporal layers
+   * for an SVC track that sends one temporal layer per subgroup. Together
+   * with FrameInput.subgroupId it lets a policy prove a gap final as soon as
+   * every subgroup has delivered past it, instead of waiting out the
+   * deadline. With 0, subgroups not yet seen in a group could still carry a
+   * missing object, so a gap is never proven final (it is still recognized
+   * as pending). At most MAX_SUBGROUPS_PER_GROUP; see
+   * validatePlayoutBufferConfig. The constructor treats an invalid value as 0.
+   */
+  subgroupsPerGroup?: number;
+
   /** DeliveryMonitor tuning (see `PlayoutBuffer.abrFeedback`) */
   delivery?: Partial<DeliveryMonitorConfig>;
 
@@ -428,6 +466,23 @@ function defaultPayloadSize(data: unknown): number {
   if (typeof data === 'string') return data.length;
   if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return data.byteLength;
   return 0;
+}
+
+/**
+ * Why a buffer configuration is invalid, or '' when it is valid (Kairos
+ * `TimingConfig::validationError` for the buffer-level fields). The
+ * PlayoutBuffer constructor never throws: it sanitizes instead.
+ */
+export function playoutBufferConfigError(config: Partial<PlayoutBufferConfig<unknown>>): string {
+  const n = config.subgroupsPerGroup;
+  if (n !== undefined && !(Number.isInteger(n) && n >= 0)) return 'subgroupsPerGroup must be a non-negative integer';
+  if (n !== undefined && n > MAX_SUBGROUPS_PER_GROUP) return 'subgroupsPerGroup exceeds MAX_SUBGROUPS_PER_GROUP';
+  return '';
+}
+
+/** True when playoutBufferConfigError() reports nothing */
+export function validatePlayoutBufferConfig(config: Partial<PlayoutBufferConfig<unknown>>): boolean {
+  return playoutBufferConfigError(config) === '';
 }
 
 function positiveInt(v: number | undefined, fallback: number): number {
@@ -470,6 +525,7 @@ export class PlayoutBuffer<T> {
   private readonly payloadSize: (data: T) => number;
   private readonly maxTrackedGroups: number;
   private readonly maxBufferedBytes: number;
+  private readonly subgroupsPerGroup: number;
 
   private syncCounter = 0;
   private groupFloor = 0;
@@ -483,6 +539,11 @@ export class PlayoutBuffer<T> {
   private underrun = false;
   private inCallback = false;
   private eventSink: PlayoutEventSink | null = null;
+  /** Published release progress (reference track) */
+  private progress: LayerProgress | null = null;
+  /** Consumed release progress (dependent track) */
+  private reference: LayerProgress | null = null;
+  private dependencyMode: LayerDependencyMode = 'keyframe';
 
   constructor(
     policy: ReleasePolicy<T>,
@@ -499,6 +560,11 @@ export class PlayoutBuffer<T> {
       ? Math.max(merged.maxTrackedGroups, merged.maxGroups)
       : Math.max(merged.maxGroups * 4, 64);
     this.maxBufferedBytes = merged.maxBufferedBytes;
+    const sg = merged.subgroupsPerGroup;
+    merged.subgroupsPerGroup = sg !== undefined && Number.isInteger(sg) && sg >= 0 && sg <= MAX_SUBGROUPS_PER_GROUP
+      ? sg
+      : 0;
+    this.subgroupsPerGroup = merged.subgroupsPerGroup;
     this.payloadSize = merged.payloadSize ?? defaultPayloadSize;
     this.ticks = merged.tickProvider ?? policy.getTickProvider?.() ?? new MonotonicTickProvider();
     this.stats = this.createInitialStats();
@@ -583,6 +649,13 @@ export class PlayoutBuffer<T> {
 
     if (isTerminalStatus(group.status)) {
       return this.refuse(groupId, objectId, 'LateArrival');
+    }
+
+    // The stream delivered this object whether or not it is kept below
+    // (duplicate, behind the cursor, group full), so its subgroup frontier
+    // advances. Repairs arrive outside any stream.
+    if (isValidSubgroupId(input.subgroupId) && (input.source ?? 'primary') === 'primary') {
+      group.subgroups.observe(input.subgroupId, objectId, input.temporalLayerId ?? 0);
     }
 
     // Objects behind the group's output cursor can never be released;
@@ -724,6 +797,7 @@ export class PlayoutBuffer<T> {
       g.status = 'skipped';
       this.stats.groupsReceived++;
       this.stats.groupsSkipped++;
+      this.progress?.onGroupDropped(groupId);
       this.emitGroupDropped(g, 'TransportUnavailable', 0);
       this.policy.onGroupCreated?.(groupId, g);
       if (groupId === this.activeGroupId) {
@@ -735,10 +809,34 @@ export class PlayoutBuffer<T> {
       existing.endOfGroupReceived = true;
       existing.status = 'skipped';
       this.stats.groupsSkipped++;
+      this.progress?.onGroupDropped(groupId);
       const discarded = this.discardAllFrames(existing);
       this.emitGroupDropped(existing, 'TransportUnavailable', discarded);
       this.policy.onEndOfGroup(groupId, existing);
     }
+  }
+
+  /**
+   * A MoQT subgroup of a group finished normally (its QUIC stream delivered FIN)
+   *
+   * Nothing more arrives on it, and it carried nothing above its last
+   * object, so it no longer holds a gap open (see FrameInput.subgroupId).
+   * Ignored for a group the buffer has not seen or has already finished.
+   */
+  markSubgroupComplete(groupId: number, subgroupId: number): void {
+    this.closeSubgroup(groupId, subgroupId, false);
+  }
+
+  /**
+   * A MoQT subgroup of a group was cut off (RESET_STREAM, or the relay
+   * abandoned it)
+   *
+   * Nothing more arrives on it, but objects it would have carried are lost:
+   * frames predicting from them are dropped (`ReferenceLost`) rather than
+   * decoded against a missing reference.
+   */
+  markSubgroupReset(groupId: number, subgroupId: number): void {
+    this.closeSubgroup(groupId, subgroupId, true);
   }
 
   // ============================================================
@@ -776,6 +874,7 @@ export class PlayoutBuffer<T> {
     this.sortedIds.length = keep;
     this.groupFloor = groupId;
     this.retiredBelow = Math.min(this.retiredBelow, groupId);
+    this.progress?.onSeek(groupId);
     this.delivery.restart();
     this.endOfTrack = false;
     this.activeGroupId = -1;
@@ -846,6 +945,70 @@ export class PlayoutBuffer<T> {
    */
   attachClock(binding: PlaybackClockBinding): boolean {
     return this.policy.attachClock?.(binding) ?? false;
+  }
+
+  // ============================================================
+  // Cross-track layer dependencies (spatial SVC, one track per layer)
+  // ============================================================
+
+  /**
+   * Publish this track's release progress for dependent layers
+   *
+   * Every released frame, missing range, finished / dropped group and seek
+   * is recorded in `progress` (null stops publishing). See LayerProgress.
+   */
+  publishProgress(progress: LayerProgress | null): void {
+    this.progress = progress;
+  }
+
+  /**
+   * Make this track's frames wait for a reference layer
+   *
+   * The policy holds a frame while `reference` reports `wait` and abandons
+   * the rest of its group (`GroupDropped / ReferenceLost`) on `lost`. null
+   * removes the dependency. Pull the reference track before this one on
+   * each tick.
+   *
+   * @returns false (and no change) if `reference` is this buffer's own
+   *          published progress, which would wait on itself forever
+   */
+  dependOn(reference: LayerProgress | null, mode: LayerDependencyMode = 'keyframe'): boolean {
+    if (reference && reference === this.progress) {
+      return false;
+    }
+    this.reference = reference;
+    this.dependencyMode = mode;
+    return true;
+  }
+
+  hasLayerDependency(): boolean {
+    return this.reference !== null;
+  }
+
+  layerDependencyMode(): LayerDependencyMode {
+    return this.dependencyMode;
+  }
+
+  /**
+   * Can a frame of `groupId` at `mediaUs` decode, given the reference
+   * layer? `ready` when there is no dependency.
+   */
+  dependencyVerdict(groupId: number, mediaUs: number | undefined): DependencyVerdict {
+    return this.reference ? this.reference.verdict(groupId, mediaUs, this.dependencyMode) : 'ready';
+  }
+
+  /**
+   * Can missing object `objectId` of `group` still arrive?
+   *
+   * From the group's subgroup frontiers and `subgroupsPerGroup`.
+   */
+  gapVerdict(group: GroupState<T>, objectId: number): GapVerdict {
+    return group.subgroups.verdict(objectId, this.subgroupsPerGroup);
+  }
+
+  /** Subgroups per group in effect (0 = unknown) */
+  getSubgroupsPerGroup(): number {
+    return this.subgroupsPerGroup;
   }
 
   // ============================================================
@@ -1106,6 +1269,7 @@ export class PlayoutBuffer<T> {
     if (reason === 'finished') {
       group.status = 'complete';
       this.stats.groupsCompleted++;
+      this.progress?.onGroupFinished(groupId);
       return;
     }
     if (reason === 'skipped') {
@@ -1117,6 +1281,7 @@ export class PlayoutBuffer<T> {
       this.stats.groupsExpired++;
       if (detail === 'None') detail = 'DeadlinePressure';
     }
+    this.progress?.onGroupDropped(groupId);
     const mediaTimeUs = this.eventSink ? this.firstMediaTime(group) : undefined;
     const discarded = this.discardAllFrames(group);
     this.emitGroupDropped(group, detail, discarded, mediaTimeUs);
@@ -1146,6 +1311,7 @@ export class PlayoutBuffer<T> {
     group.frames.delete(objectId);
     this.bufferedBytes -= Math.min(this.bufferedBytes, this.payloadSize(f.data));
     if (f.source === 'repair') this.stats.repairedFramesReleased++;
+    this.progress?.onReleased(group.groupId, f.isKeyframe, f.mediaTimeUs);
     return f;
   }
 
@@ -1199,6 +1365,7 @@ export class PlayoutBuffer<T> {
    * Report that objects [first, last] of a group will never be released
    */
   reportMissing(groupId: number, firstObjectId: number, lastObjectId: number, reason: DropReason): void {
+    this.progress?.onObjectsMissing(groupId);
     if (!this.eventSink) return;
     this.deliver(makePlayoutEvent('ObjectsMissing', {
       reason,
@@ -1310,6 +1477,7 @@ export class PlayoutBuffer<T> {
     this.delivery.reset();
     this.stats = this.createInitialStats();
     this.renditionBaseline = { ...this.stats };
+    this.progress?.reset();
     this.ticks.reset();
     this.policy.reset();
   }
@@ -1413,6 +1581,15 @@ export class PlayoutBuffer<T> {
     return media;
   }
 
+  private closeSubgroup(groupId: number, subgroupId: number, truncated: boolean): void {
+    if (this.inCallback || !isValidSubgroupId(subgroupId)) return;
+    const group = this.groups.get(groupId);
+    if (!group || isTerminalStatus(group.status)) {
+      return;
+    }
+    group.subgroups.close(subgroupId, truncated);
+  }
+
   private createGroup(groupId: number): GroupState<T> {
     const now = this.ticks.now();
     const group: GroupState<T> = {
@@ -1430,6 +1607,7 @@ export class PlayoutBuffer<T> {
       frameCount: 0,
       endOfGroupReceived: false,
       status: 'receiving',
+      subgroups: new SubgroupTracker(),
     };
     this.groups.set(groupId, group);
     this.insertSortedId(groupId);

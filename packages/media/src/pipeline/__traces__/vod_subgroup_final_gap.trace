@@ -1,0 +1,14 @@
+# Pure VOD (no maxWait) normally blocks on a gap forever. With subgroup
+# ids, a gap the only subgroup has passed can never fill, so it is
+# skipped at once (Object mode), and playout continues into group 1.
+policy vod
+config minBuffer=1 pacing=0 gapSkip=object subgroups=1
+t 0   add g=0 o=0 key sg=0
+t 0   add g=0 o=1 sg=0
+t 0   add g=0 o=3 sg=0
+t 0   eog g=0
+t 10  pull expect=0:0,0:1,0:3
+t 10  expect-events ObjectsMissing:TransportUnavailable=1 Underrun=0
+t 20  add g=1 o=0 key sg=0
+t 20  add g=1 o=1 sg=0
+t 30  pull expect=1:0,1:1

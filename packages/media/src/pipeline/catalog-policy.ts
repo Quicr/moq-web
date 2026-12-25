@@ -20,11 +20,13 @@
  * | `totalGroups`                    | VOD `endGroupId` (EndOfTrack)                   |
  * | `avgBitrate`                     | `maxBufferedBytes` sized to the rendition       |
  * | `temporalId` / `spatialId`       | default SVC layer hints for the track's frames  |
+ * | `subgroupsPerGroup` (layout hint)| gap finality from per-subgroup stream frontiers |
  *
  * Every catalog value is peer-controlled and is sanitized before use.
  */
 
 import { PlayoutBuffer, type PlayoutBufferConfig } from './playout-buffer.js';
+import { MAX_SUBGROUPS_PER_GROUP } from './subgroup-tracker.js';
 import type { ReleasePolicy } from './release-policy.js';
 import {
   LiveReleasePolicy,
@@ -64,6 +66,14 @@ export interface CatalogTrackInfo {
   renderGroup?: number;
   temporalId?: number;
   spatialId?: number;
+  /**
+   * Subgroups (QUIC streams) per group, if the publisher's layout is known:
+   * 1 for single-quality / simulcast tracks, the temporal-layer count for
+   * one-temporal-layer-per-subgroup SVC. Not an MSF field; values outside
+   * [1, MAX_SUBGROUPS_PER_GROUP] are dropped. See
+   * PlayoutBufferConfig.subgroupsPerGroup.
+   */
+  subgroupsPerGroup?: number;
   /** Audio frame duration in µs (Opus 20 000 default; AAC 1024 samples) */
   frameDurationUs?: number;
 }
@@ -130,6 +140,12 @@ export function sanitizeCatalogTrack(raw: CatalogTrackInfo): CatalogTrackInfo {
   }
   if (t.totalGroups !== undefined && !(Number.isSafeInteger(t.totalGroups) && t.totalGroups > 0)) {
     t.totalGroups = undefined;
+  }
+  if (
+    t.subgroupsPerGroup !== undefined &&
+    !(Number.isInteger(t.subgroupsPerGroup) && t.subgroupsPerGroup >= 1 && t.subgroupsPerGroup <= MAX_SUBGROUPS_PER_GROUP)
+  ) {
+    t.subgroupsPerGroup = undefined;
   }
   if (t.frameDurationUs !== undefined) {
     t.frameDurationUs = Number.isNaN(t.frameDurationUs)
@@ -223,6 +239,9 @@ export function liveConfigFromCatalog(raw: CatalogTrackInfo): CatalogLiveConfig 
   if (t.timescale !== undefined) {
     cfg.catalogTimescale = t.timescale;
     buffer.catalogTimescale = t.timescale;
+  }
+  if (t.subgroupsPerGroup !== undefined) {
+    buffer.subgroupsPerGroup = t.subgroupsPerGroup;
   }
 
   if (t.avgBitrate !== undefined) {

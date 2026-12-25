@@ -24,7 +24,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { PlayoutBuffer } from './playout-buffer';
+import { PlayoutBuffer, validatePlayoutBufferConfig } from './playout-buffer';
 import { LiveReleasePolicy, type LiveReleasePolicyConfig } from './live-release-policy';
 import { VodReleasePolicy } from './vod-release-policy';
 import { AudioReleasePolicy } from './audio-release-policy';
@@ -296,5 +296,21 @@ describe('playout-buffer-factory - existing factories keep their policy types', 
     }
     const dvr = POLICY_PRESETS.dvr<Uint8Array>().getPolicy() as VodReleasePolicy<Uint8Array>;
     expect(dvr.getConfig().maxWaitTimeMs).toBe(5000);
+  });
+});
+
+describe('Catalog - subgroup layout', () => {
+  it('subgroupsPerGroup flows into the config; out-of-range values are dropped', () => {
+    const t: CatalogTrackInfo = { isLive: true, kind: 'video' };
+    t.subgroupsPerGroup = 3;
+    expect(liveConfigFromCatalog(t).buffer.subgroupsPerGroup).toBe(3);
+    t.subgroupsPerGroup = 0;
+    expect(liveConfigFromCatalog(t).buffer.subgroupsPerGroup ?? 0).toBe(0);
+    t.subgroupsPerGroup = 200;
+    const cfg = liveConfigFromCatalog(t).buffer;
+    expect(cfg.subgroupsPerGroup ?? 0).toBe(0);
+    expect(validatePlayoutBufferConfig(cfg)).toBe(true);
+    // TS-only: the value reaches the buffer built from the catalog.
+    expect(createPlayoutBufferFromCatalog<Uint8Array>({ isLive: false, subgroupsPerGroup: 2 }).getSubgroupsPerGroup()).toBe(2);
   });
 });

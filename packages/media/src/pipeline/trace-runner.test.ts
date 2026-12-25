@@ -151,6 +151,7 @@ function runTrace(name: string, text: string): void {
       maxGroups: num(config, 'maxActiveGroups', 16),
       maxFramesPerGroup: num(config, 'maxFramesPerGroup', KAIROS_TIMING_DEFAULTS.maxFramesPerGroup),
       maxBufferedBytes: num(config, 'maxBytes', 0),
+      subgroupsPerGroup: num(config, 'subgroups', 0),
     });
     const events: PlayoutEvent[] = [];
     buffer.setEventSink((e) => events.push({ ...e }));
@@ -199,12 +200,19 @@ function runTrace(name: string, text: string): void {
           isDiscardable: flag(kv, 'disc', false),
           source: flag(kv, 'repair', false) ? 'repair' : 'primary',
           renditionBitrate: kv.has('bitrate') ? num(kv, 'bitrate', 0) : undefined,
+          subgroupId: kv.has('sg') ? num(kv, 'sg', 0) : undefined,
         });
         if (kv.has('accepted')) expect(accepted, where).toBe(flag(kv, 'accepted', true));
         break;
       }
       case 'eog':
         buf.markGroupComplete(num(kv, 'g', 0));
+        break;
+      case 'sgend':
+        buf.markSubgroupComplete(num(kv, 'g', 0), num(kv, 'sg', 0));
+        break;
+      case 'sgreset':
+        buf.markSubgroupReset(num(kv, 'g', 0), num(kv, 'sg', 0));
         break;
       case 'skip':
         buf.skipGroup(num(kv, 'g', 0));
@@ -259,7 +267,7 @@ describe('Trace corpus (shared with Kairos)', () => {
   const traces = readdirSync(TRACE_DIR).filter((f) => f.endsWith('.trace')).sort();
 
   it('contains the shared corpus', () => {
-    expect(traces.length).toBeGreaterThanOrEqual(14);
+    expect(traces.length).toBeGreaterThanOrEqual(17);
   });
 
   for (const file of traces) {
