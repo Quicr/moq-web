@@ -1,0 +1,27 @@
+# L1T2 with T1 frames sent as datagrams (MoQT picks the delivery mode per
+# object): T0 {0,2,4} on sg 0, T1 {1,3,5} as datagrams, so one subgroup
+# per group. Group 0: datagram 3 is late while sg 0 is already past it; a
+# stream-only view would call it never published, but a datagram track
+# keeps the gap pending, and 3 is released once it lands. Group 1:
+# datagram 3 is lost (no stream ever says so); deadline pressure forces
+# the policy past it, T1 is dropped only until T0 object 4, and the
+# group is not abandoned.
+policy live
+config profile=Interactive maxLatency=500 catchUp=0 subgroups=1
+t 0   add g=0 o=0 key sg=0
+t 0   add g=0 o=1 tl=1
+t 0   add g=0 o=2 sg=0
+t 0   add g=0 o=4 sg=0
+t 40  pull expect=0:0,0:1,0:2
+t 40  add g=0 o=3 tl=1
+t 80  pull expect=0:3,0:4
+t 80  expect-events ObjectsMissing=0
+t 80  eog g=0
+t 100 add g=1 o=0 key sg=0
+t 100 add g=1 o=1 tl=1
+t 100 add g=1 o=2 sg=0
+t 100 add g=1 o=4 sg=0
+t 100 add g=1 o=5 tl=1
+t 140 pull expect=1:0,1:1,1:2
+t 560 pull expect=1:4,1:5
+t 560 expect-events ObjectsMissing:DeadlinePressure=1 GroupDropped=0

@@ -29,7 +29,14 @@ import {
   type PlayoutEvent,
   type PlayoutEventSink,
 } from './playout-events.js';
-import { MAX_SUBGROUPS_PER_GROUP, SubgroupTracker, isValidSubgroupId, type GapVerdict } from './subgroup-tracker.js';
+import {
+  MAX_SUBGROUPS_PER_GROUP,
+  NO_DATAGRAMS,
+  SubgroupTracker,
+  isValidSubgroupId,
+  type GapVerdict,
+  type SubgroupResetKind,
+} from './subgroup-tracker.js';
 import type { DependencyVerdict, LayerDependencyMode, LayerProgress } from './layer-dependency.js';
 
 // ============================================================
@@ -275,9 +282,14 @@ export interface FrameInput<T> {
    * has delivered, which lets policies tell a gap that can still fill (some
    * open subgroup has not yet passed it) from one that never will.
    * Single-quality and simulcast tracks have one subgroup per group; SVC
-   * tracks typically carry one temporal layer per subgroup. Leave unset for
-   * datagram delivery, where no ordering holds. A value that is not a
-   * non-negative safe integer is ignored (treated as unset).
+   * tracks typically carry one temporal layer per subgroup.
+   *
+   * Leave unset for an object that arrived as a datagram. MoQT chooses the
+   * delivery mode per object, a group may mix both, and a datagram carries
+   * no subgroup ID; it can be dropped silently (delivery timeout, too large
+   * for the path), so a group that has seen one never proves a gap final.
+   * A value that is not a non-negative safe integer is ignored (treated as
+   * unset, i.e. a datagram).
    */
   subgroupId?: number;
 
@@ -438,6 +450,19 @@ export interface PlayoutBufferConfig<T = unknown> {
    */
   subgroupsPerGroup?: number;
 
+  /**
+   * The track may deliver objects as datagrams (default false; Kairos
+   * `TimingConfig::datagramObjects`)
+   *
+   * MoQT picks the delivery mode per object, so a publisher can send small
+   * enhancement-layer frames as datagrams and the rest on subgroup streams.
+   * A datagram can be dropped without notice, so a gap in a group that may
+   * carry one is never proven final. The buffer learns this from the first
+   * object without a subgroup ID; set it to cover a group whose datagrams
+   * are all lost.
+   */
+  datagramObjects?: boolean;
+
   /** DeliveryMonitor tuning (see `PlayoutBuffer.abrFeedback`) */
   delivery?: Partial<DeliveryMonitorConfig>;
 
@@ -544,6 +569,11 @@ export class PlayoutBuffer<T> {
   /** Consumed release progress (dependent track) */
   private reference: LayerProgress | null = null;
   private dependencyMode: LayerDependencyMode = 'keyframe';
+  /**
+   * Lowest temporal layer seen on a datagram object of this track
+   * (NO_DATAGRAMS until one arrives); later groups assume datagrams.
+   */
+  private datagramLayer = NO_DATAGRAMS;
 
   constructor(
     policy: ReleasePolicy<T>,
@@ -653,9 +683,16 @@ export class PlayoutBuffer<T> {
 
     // The stream delivered this object whether or not it is kept below
     // (duplicate, behind the cursor, group full), so its subgroup frontier
-    // advances. Repairs arrive outside any stream.
-    if (isValidSubgroupId(input.subgroupId) && (input.source ?? 'primary') === 'primary') {
-      group.subgroups.observe(input.subgroupId, objectId, input.temporalLayerId ?? 0);
+    // advances. Repairs arrive outside any stream; a primary object without
+    // a subgroup came as a datagram.
+    if ((input.source ?? 'primary') === 'primary') {
+      const layer = input.temporalLayerId ?? 0;
+      if (isValidSubgroupId(input.subgroupId)) {
+        group.subgroups.observe(input.subgroupId, objectId, layer);
+      } else {
+        group.subgroups.observeDatagram(layer);
+        this.datagramLayer = Math.min(this.datagramLayer, layer);
+      }
     }
 
     // Objects behind the group's output cursor can never be released;
@@ -831,12 +868,15 @@ export class PlayoutBuffer<T> {
    * A MoQT subgroup of a group was cut off (RESET_STREAM, or the relay
    * abandoned it)
    *
-   * Nothing more arrives on it, but objects it would have carried are lost:
-   * frames predicting from them are dropped (`ReferenceLost`) rather than
-   * decoded against a missing reference.
+   * With `'abandoned'` (the default; MoQT DELIVERY_TIMEOUT) objects it had
+   * not delivered are lost: frames predicting from them are dropped
+   * (`ReferenceLost`) rather than decoded against a missing reference. With
+   * `'resumable'` (any other reset code, e.g. a relay reopening the subgroup
+   * to forward out of order) they are still waited for. Either way, objects
+   * that later arrive for the subgroup are accepted.
    */
-  markSubgroupReset(groupId: number, subgroupId: number): void {
-    this.closeSubgroup(groupId, subgroupId, true);
+  markSubgroupReset(groupId: number, subgroupId: number, kind: SubgroupResetKind = 'abandoned'): void {
+    this.closeSubgroup(groupId, subgroupId, true, kind);
   }
 
   // ============================================================
@@ -1478,6 +1518,7 @@ export class PlayoutBuffer<T> {
     this.stats = this.createInitialStats();
     this.renditionBaseline = { ...this.stats };
     this.progress?.reset();
+    this.datagramLayer = NO_DATAGRAMS;
     this.ticks.reset();
     this.policy.reset();
   }
@@ -1581,13 +1622,18 @@ export class PlayoutBuffer<T> {
     return media;
   }
 
-  private closeSubgroup(groupId: number, subgroupId: number, truncated: boolean): void {
+  private closeSubgroup(
+    groupId: number,
+    subgroupId: number,
+    truncated: boolean,
+    kind: SubgroupResetKind = 'abandoned'
+  ): void {
     if (this.inCallback || !isValidSubgroupId(subgroupId)) return;
     const group = this.groups.get(groupId);
     if (!group || isTerminalStatus(group.status)) {
       return;
     }
-    group.subgroups.close(subgroupId, truncated);
+    group.subgroups.close(subgroupId, truncated, kind);
   }
 
   private createGroup(groupId: number): GroupState<T> {
@@ -1609,6 +1655,13 @@ export class PlayoutBuffer<T> {
       status: 'receiving',
       subgroups: new SubgroupTracker(),
     };
+    // A track that uses datagrams may lose one of this group before any
+    // arrives: keep its gaps pending from the start.
+    if (this.datagramLayer !== NO_DATAGRAMS) {
+      group.subgroups.observeDatagram(this.datagramLayer);
+    } else if (this.config.datagramObjects) {
+      group.subgroups.observeDatagram(0);
+    }
     this.groups.set(groupId, group);
     this.insertSortedId(groupId);
     return group;

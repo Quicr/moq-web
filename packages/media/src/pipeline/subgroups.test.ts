@@ -24,6 +24,8 @@
  *   `validatePlayoutBufferConfig` / `playoutBufferConfigError`; the buffer
  *   itself sanitizes an out-of-range value to 0 (checked too). The
  *   `TimingConfigBuilder::withSubgroupsPerGroup` line has no TS counterpart.
+ * - `TimingConfig::datagramObjects` → buffer config `datagramObjects`;
+ *   `SubgroupResetKind::Abandoned / Resumable` → 'abandoned' / 'resumable'.
  * - `hasGroup(id)` / `getGroupState(id)` → `getGroup(id)`;
  *   `activeGroupId()` → `getActiveGroupId()`; `stats()` → `getStats()`.
  */
@@ -34,6 +36,7 @@ import {
   playoutBufferConfigError,
   validatePlayoutBufferConfig,
   type FrameEntry,
+  type PlayoutBufferConfig,
 } from './playout-buffer';
 import type { ReleasePolicy } from './release-policy';
 import { LiveReleasePolicy, liveConfigFromProfile, type LiveReleasePolicyConfig } from './live-release-policy';
@@ -58,8 +61,13 @@ class Harness<P extends ReleasePolicy<Payload>> {
   readonly events: PlayoutEvent[] = [];
   readonly buf: PlayoutBuffer<Payload>;
 
-  constructor(readonly policy: P, subgroups: number) {
-    this.buf = new PlayoutBuffer<Payload>(policy, { ...ROOMY, subgroupsPerGroup: subgroups, tickProvider: this.clock });
+  constructor(readonly policy: P, subgroups: number, extra: Partial<PlayoutBufferConfig<Payload>> = {}) {
+    this.buf = new PlayoutBuffer<Payload>(policy, {
+      ...ROOMY,
+      subgroupsPerGroup: subgroups,
+      tickProvider: this.clock,
+      ...extra,
+    });
     this.buf.setEventSink((e) => this.events.push({ ...e }));
   }
 
@@ -194,11 +202,64 @@ describe('SubgroupTracker', () => {
     expect(t.verdict(2, 2).minLayer).toBe(0); // layer unknown
   });
 
-  it('an out-of-order object never lowers a frontier', () => {
+  it('an object below the frontier means the subgroup resumed on a new stream', () => {
     const t = new SubgroupTracker();
     t.observe(0, 5, 0);
-    t.observe(0, 2, 0);
     expect(t.verdict(3, 1).state).toBe('final');
+    t.observe(0, 2, 0); // one stream never goes backwards
+    expect(t.verdict(3, 1).state).toBe('pending');
+    expect(t.verdict(4, 1).state).toBe('pending');
+    t.close(0, /* truncated */ false);
+    expect(t.verdict(3, 1).state).toBe('final'); // FIN of the new stream ends it
+  });
+
+  it('an abandoned reset is final; a resumable one stays pending', () => {
+    const t = new SubgroupTracker();
+    t.observe(0, 0, 0);
+    t.observe(0, 4, 0);
+    t.observe(1, 1, 1);
+    t.close(1, true, 'resumable');
+    let v = t.verdict(3, 2);
+    expect(v.state).toBe('pending');
+    expect(v.minLayer).toBe(1);
+    t.close(1, true, 'abandoned'); // the later signal wins
+    v = t.verdict(3, 2);
+    expect(v.state).toBe('final');
+    expect(v.mayBeLost).toBe(true);
+  });
+
+  it('a subgroup that delivers after a reset is reopened', () => {
+    const t = new SubgroupTracker();
+    t.observe(0, 0, 0);
+    t.observe(0, 6, 0);
+    t.observe(1, 1, 1);
+    t.close(1, true);
+    expect(t.verdict(3, 2).mayBeLost).toBe(true);
+    t.observe(1, 7, 1); // relay reopened sg 1 on a new stream
+    const v = t.verdict(3, 2);
+    expect(v.state).toBe('pending'); // 3 may follow on yet another stream
+    expect(v.minLayer).toBe(1);
+    expect(v.mayBeLost).toBe(false);
+  });
+
+  it('datagrams keep every gap pending at the lowest datagram layer', () => {
+    const t = new SubgroupTracker();
+    t.observe(0, 0, 0);
+    t.observe(0, 4, 0);
+    t.close(0, false);
+    expect(t.verdict(3, 1).state).toBe('final');
+    t.observeDatagram(2);
+    t.observeDatagram(1);
+    expect(t.hasDatagrams()).toBe(true);
+    const v = t.verdict(3, 1);
+    expect(v.state).toBe('pending');
+    expect(v.minLayer).toBe(1);
+  });
+
+  it('datagrams alone give no stream information', () => {
+    const t = new SubgroupTracker();
+    t.observeDatagram(0);
+    expect(t.verdict(3, 1).state).toBe('unknown');
   });
 
   it('minLayer is the lowest layer that could still carry the object', () => {
@@ -466,5 +527,116 @@ describe('VOD policy - subgroup-aware gaps', () => {
     expect(oids(h.pull())).toEqual([0, 1]);
     h.advance(10_000);
     expect(h.pull().length).toBe(0);
+  });
+});
+
+describe('Datagrams and resumed subgroups', () => {
+  /** Object on a datagram: no subgroup ID. */
+  function addDg(h: Harness<ReleasePolicy<Payload>>, gid: number, oid: number, layer: number): boolean {
+    return h.buf.addFrame({
+      groupId: gid,
+      objectId: oid,
+      data: new Uint8Array([oid & 0xff]),
+      temporalLayerId: layer,
+    });
+  }
+
+  it('an enhancement datagram is not written off while the base stream is past it', () => {
+    // L1T2 with T1 frames as datagrams: one subgroup (T0), so without
+    // datagram awareness object 3 would be declared never published.
+    const h = liveHarness(1);
+    expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+    expect(addDg(h, 0, 1, 1)).toBe(true);
+    expect(addSg(h, 0, 2, 0, 0)).toBe(true);
+    expect(addSg(h, 0, 4, 0, 0)).toBe(true); // datagram 3 still in flight
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([0, 1, 2]);
+    expect(addDg(h, 0, 3, 1)).toBe(true);
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([3, 4]);
+    expect(h.count('ObjectsMissing')).toBe(0);
+  });
+
+  it('a lost enhancement datagram drops only its layer under deadline pressure', () => {
+    const h = liveHarness(1);
+    expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+    expect(addDg(h, 0, 1, 1)).toBe(true);
+    expect(addSg(h, 0, 2, 0, 0)).toBe(true);
+    expect(addSg(h, 0, 4, 0, 0)).toBe(true);
+    expect(addDg(h, 0, 5, 1)).toBe(true);
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([0, 1, 2]);
+
+    advanceToDeadlinePressure(h);
+    expect(oids(h.pull())).toEqual([4, 5]); // T1 drop ends at T0 frame 4
+    const lost = h.first('ObjectsMissing');
+    expect(lost).toBeDefined();
+    expect(lost!.firstObjectId).toBe(3);
+    expect(h.count('GroupDropped')).toBe(0);
+    expect(h.policy.getStats().gapsFinalSkipped).toBe(0);
+  });
+
+  it('later groups of a datagram track keep gaps pending before any datagram', () => {
+    const h = liveHarness(1);
+    expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+    expect(addDg(h, 0, 1, 1)).toBe(true);
+    expect(addSg(h, 1, 0, 0, 0)).toBe(true);
+    expect(addSg(h, 1, 2, 0, 0)).toBe(true); // group 1's datagram 1 not seen yet
+    const g1 = h.buf.getGroup(1);
+    expect(g1).toBeDefined();
+    expect(h.buf.gapVerdict(g1!, 1).state).toBe('pending');
+    expect(h.buf.gapVerdict(g1!, 1).minLayer).toBe(1);
+  });
+
+  it('datagramObjects covers a group whose datagrams are all lost', () => {
+    for (const declared of [false, true]) {
+      const h = new Harness(new LiveReleasePolicy<Payload>(subPolicyConfig()), 1, { datagramObjects: declared });
+      expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+      expect(addSg(h, 0, 2, 0, 0)).toBe(true);
+      const g = h.buf.getGroup(0);
+      expect(g).toBeDefined();
+      const v = h.buf.gapVerdict(g!, 1);
+      expect(v.state, `declared=${declared}`).toBe(declared ? 'pending' : 'final');
+      expect(v.minLayer, `declared=${declared}`).toBe(0); // layer unknown until a datagram arrives
+    }
+  });
+
+  it('a resumable reset waits for the subgroup to reopen', () => {
+    const h = liveHarness(2);
+    expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+    expect(addSg(h, 0, 1, 1, 1)).toBe(true);
+    expect(addSg(h, 0, 2, 0, 0)).toBe(true);
+    expect(addSg(h, 0, 4, 0, 0)).toBe(true);
+    h.buf.markSubgroupReset(0, 1, 'resumable');
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([0, 1, 2]);
+    expect(addSg(h, 0, 3, 1, 1)).toBe(true); // forwarded on a new stream
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([3, 4]);
+    expect(h.count('ObjectsMissing')).toBe(0);
+  });
+
+  it('an abandoned reset skips the gap without waiting', () => {
+    const h = liveHarness(2);
+    expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+    expect(addSg(h, 0, 1, 1, 1)).toBe(true);
+    expect(addSg(h, 0, 2, 0, 0)).toBe(true);
+    expect(addSg(h, 0, 4, 0, 0)).toBe(true);
+    h.buf.markSubgroupReset(0, 1, 'abandoned');
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([0, 1, 2, 4]); // no wait for 3
+    expect(h.count('ObjectsMissing', 'TransportUnavailable')).toBe(1);
+  });
+
+  it('reset clears the learned datagram layer', () => {
+    const h = liveHarness(1);
+    expect(addSg(h, 0, 0, 0, 0)).toBe(true);
+    expect(addDg(h, 0, 1, 1)).toBe(true);
+    h.buf.reset();
+    expect(addSg(h, 5, 0, 0, 0)).toBe(true);
+    expect(addSg(h, 5, 2, 0, 0)).toBe(true);
+    const g = h.buf.getGroup(5);
+    expect(g).toBeDefined();
+    expect(h.buf.gapVerdict(g!, 1).state).toBe('final');
   });
 });
