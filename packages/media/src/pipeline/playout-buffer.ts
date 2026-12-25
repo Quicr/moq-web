@@ -871,9 +871,10 @@ export class PlayoutBuffer<T> {
    * With `'abandoned'` (the default; MoQT DELIVERY_TIMEOUT) objects it had
    * not delivered are lost: frames predicting from them are dropped
    * (`ReferenceLost`) rather than decoded against a missing reference. With
-   * `'resumable'` (any other reset code, e.g. a relay reopening the subgroup
-   * to forward out of order) they are still waited for. Either way, objects
-   * that later arrive for the subgroup are accepted.
+   * `'resumable'` (the subscription continues: resumed after a pause, or a
+   * relay skipping ahead) they are waited for. When the subgroup's next
+   * stream starts, the objects it skipped are lost. Report every reset: a
+   * new stream is recognized only after one.
    */
   markSubgroupReset(groupId: number, subgroupId: number, kind: SubgroupResetKind = 'abandoned'): void {
     this.closeSubgroup(groupId, subgroupId, true, kind);

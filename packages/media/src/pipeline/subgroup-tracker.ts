@@ -36,10 +36,11 @@ export type GapState = 'unknown' | 'pending' | 'final';
  *
  * - `abandoned`: the subgroup will not resume: objects it had not delivered
  *   are lost. MoQT DELIVERY_TIMEOUT (the publisher SHOULD NOT reopen it).
- * - `resumable`: the subgroup may resume on a new stream, e.g. a relay that
- *   resets a stream to forward an object out of order. Objects it had not
- *   delivered may still arrive; they are waited for (bounded by the
- *   deadline) rather than written off.
+ * - `resumable`: the subgroup may continue on a new stream: a paused
+ *   subscription resumed (the sender MUST reset on pause and MAY open a new
+ *   stream on resume), or a relay forwarding an object that is not the next
+ *   one. Missing objects are waited for (bounded by the deadline); when the
+ *   new stream starts, whatever it skipped is lost.
  */
 export type SubgroupResetKind = 'abandoned' | 'resumable';
 
@@ -87,8 +88,10 @@ interface Entry {
   truncated: boolean;
   /** Reset, but may reopen on a new stream */
   resumable: boolean;
-  /** Reopened: the frontier no longer proves absence */
-  resumed: boolean;
+  /** [lostFrom, lostTo) skipped by a new stream */
+  hasLost: boolean;
+  lostFrom: number;
+  lostTo: number;
 }
 
 /**
@@ -99,12 +102,15 @@ interface Entry {
  * seen. A subgroup that ended normally (FIN) carried nothing above its last
  * object; one that was reset may have.
  *
- * Two things void a frontier as proof. A subgroup that reappears after it
- * ended, or delivers below its frontier, has resumed on a new stream (MoQT
- * lets a relay reset a subgroup stream and reopen it to forward out of
- * order), so anything it has not delivered may still come. Datagram objects
- * belong to no subgroup and can be dropped without notice, so a group that
- * carries them keeps every gap pending.
+ * A subgroup that delivers again after its stream ended continues on a new
+ * stream, and a new stream only moves forward: after a pause or a relay skip
+ * it starts at a later object, so the objects between the old frontier and
+ * its first object were published but never forwarded. They are recorded as
+ * a lost range, a possible reference loss. This needs every reset reported
+ * (markSubgroupReset); a frontier that jumps on what looks like the same
+ * stream is taken as a gap in the IDs. Datagram objects belong to no
+ * subgroup and can be dropped without notice, so a group that carries them
+ * keeps every gap pending.
  *
  * Fixed capacity (MAX_SUBGROUPS_PER_GROUP); a group naming more subgroups is
  * marked overflowed and reports `unknown` from then on, falling back to
@@ -124,10 +130,16 @@ export class SubgroupTracker {
     if (!e) return;
     if (e.closed) {
       // Ended, yet delivering: a new stream for the same subgroup.
+      // It skipped everything between the old frontier and here.
+      const from = e.hasObjects ? e.highest + 1 : 0;
+      if (objectId > from) {
+        e.lostFrom = e.hasLost ? Math.min(e.lostFrom, from) : from;
+        e.lostTo = e.hasLost ? Math.max(e.lostTo, objectId) : objectId;
+        e.hasLost = true;
+      }
       e.closed = false;
       e.truncated = false;
       e.resumable = false;
-      e.resumed = true;
     }
     if (!e.hasObjects) {
       e.hasObjects = true;
@@ -135,8 +147,6 @@ export class SubgroupTracker {
       e.highest = objectId;
     } else if (objectId > e.highest) {
       e.highest = objectId; // in-order stream: frontier only rises
-    } else if (objectId < e.highest) {
-      e.resumed = true; // below the frontier: not the same stream
     }
   }
 
@@ -176,7 +186,12 @@ export class SubgroupTracker {
     let lost = false;
     let layer = NO_LAYER;
     for (const e of this.entries) {
-      if (e.hasObjects && e.highest >= objectId && !e.resumed) {
+      if (e.hasLost && objectId >= e.lostFrom && objectId < e.lostTo) {
+        lost = true; // skipped when the subgroup moved to a new stream
+        layer = Math.min(layer, e.temporalLayer);
+        continue;
+      }
+      if (e.hasObjects && e.highest >= objectId) {
         continue; // passed it: cannot carry it
       }
       if (e.closed && !e.truncated) {
@@ -235,7 +250,9 @@ export class SubgroupTracker {
       closed: false,
       truncated: false,
       resumable: false,
-      resumed: false,
+      hasLost: false,
+      lostFrom: 0,
+      lostTo: 0,
     };
     this.entries.push(e);
     return e;

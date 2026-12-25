@@ -202,17 +202,6 @@ describe('SubgroupTracker', () => {
     expect(t.verdict(2, 2).minLayer).toBe(0); // layer unknown
   });
 
-  it('an object below the frontier means the subgroup resumed on a new stream', () => {
-    const t = new SubgroupTracker();
-    t.observe(0, 5, 0);
-    expect(t.verdict(3, 1).state).toBe('final');
-    t.observe(0, 2, 0); // one stream never goes backwards
-    expect(t.verdict(3, 1).state).toBe('pending');
-    expect(t.verdict(4, 1).state).toBe('pending');
-    t.close(0, /* truncated */ false);
-    expect(t.verdict(3, 1).state).toBe('final'); // FIN of the new stream ends it
-  });
-
   it('an abandoned reset is final; a resumable one stays pending', () => {
     const t = new SubgroupTracker();
     t.observe(0, 0, 0);
@@ -228,18 +217,44 @@ describe('SubgroupTracker', () => {
     expect(v.mayBeLost).toBe(true);
   });
 
-  it('a subgroup that delivers after a reset is reopened', () => {
+  it('a new stream after a reset loses what it skipped', () => {
+    // Paused after object 2, resumed at the latest object, 6.
+    const t = new SubgroupTracker();
+    for (const o of [0, 1, 2]) t.observe(0, o, 0);
+    t.close(0, true, 'resumable');
+    expect(t.verdict(4, 1).state).toBe('pending'); // may still resume
+    t.observe(0, 6, 0);
+    for (const o of [3, 4, 5]) {
+      const v = t.verdict(o, 1);
+      expect(v.state, `o=${o}`).toBe('final');
+      expect(v.mayBeLost, `o=${o}`).toBe(true);
+      expect(v.minLayer, `o=${o}`).toBe(0);
+    }
+    expect(t.verdict(8, 1).state).toBe('pending'); // ahead of the new stream
+    t.observe(0, 7, 0);
+    expect(t.verdict(8, 1).state).toBe('pending');
+  });
+
+  it('a new stream that continues at the next object loses nothing', () => {
     const t = new SubgroupTracker();
     t.observe(0, 0, 0);
-    t.observe(0, 6, 0);
+    t.observe(0, 4, 0);
     t.observe(1, 1, 1);
-    t.close(1, true);
-    expect(t.verdict(3, 2).mayBeLost).toBe(true);
-    t.observe(1, 7, 1); // relay reopened sg 1 on a new stream
-    const v = t.verdict(3, 2);
-    expect(v.state).toBe('pending'); // 3 may follow on yet another stream
-    expect(v.minLayer).toBe(1);
-    expect(v.mayBeLost).toBe(false);
+    t.close(1, true, 'resumable');
+    t.observe(1, 2, 1); // relay resumed right after object 1
+    expect(t.verdict(3, 2).state).toBe('pending');
+    expect(t.verdict(3, 2).mayBeLost).toBe(false);
+  });
+
+  it('lost ranges from repeated skips merge', () => {
+    const t = new SubgroupTracker();
+    t.observe(0, 0, 1);
+    t.close(0, true, 'resumable');
+    t.observe(0, 3, 1);
+    t.close(0, true, 'resumable');
+    t.observe(0, 8, 1);
+    for (const o of [1, 2, 4, 7]) expect(t.verdict(o, 1).mayBeLost, `o=${o}`).toBe(true);
+    expect(t.verdict(5, 1).minLayer).toBe(1);
   });
 
   it('datagrams keep every gap pending at the lowest datagram layer', () => {
@@ -599,6 +614,35 @@ describe('Datagrams and resumed subgroups', () => {
       expect(v.state, `declared=${declared}`).toBe(declared ? 'pending' : 'final');
       expect(v.minLayer, `declared=${declared}`).toBe(0); // layer unknown until a datagram arrives
     }
+  });
+
+  it('resuming a paused base subgroup at a later object abandons the group', () => {
+    const h = liveHarness(1);
+    for (const o of [0, 1, 2]) expect(addSg(h, 0, o, 0)).toBe(true);
+    h.buf.markSubgroupReset(0, 0, 'resumable'); // paused
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([0, 1, 2]);
+    expect(addSg(h, 0, 6, 0)).toBe(true); // resumed at the latest object
+    expect(addSg(h, 0, 7, 0)).toBe(true);
+    expect(addSg(h, 1, 0, 0)).toBe(true);
+    h.advance(JITTER + 1);
+    let out = h.pull();
+    if (out.length === 0) out = h.pull();
+    expect(oids(out)).toEqual([0]); // next group's keyframe, not 6
+    expect(h.buf.getActiveGroupId()).toBe(1);
+    expect(h.count('GroupDropped', 'ReferenceLost')).toBe(1);
+  });
+
+  it('resuming a paused enhancement subgroup drops only its layer', () => {
+    const h = liveHarness(3);
+    for (let o = 0; o <= 5; ++o) expect(addL1T3(h, 0, o)).toBe(true);
+    h.buf.markSubgroupReset(0, 1, 'resumable'); // T1 after 2
+    for (const o of [7, 8, 9]) expect(addL1T3(h, 0, o)).toBe(true);
+    expect(addL1T3(h, 0, 10)).toBe(true); // T1 resumes at 10: 6 was skipped
+    h.advance(JITTER + 1);
+    expect(oids(h.pull())).toEqual([0, 1, 2, 3, 4, 5, 8, 9, 10]);
+    expect(h.count('ObjectsMissing', 'ReferenceLost')).toBe(1); // 7 (T2)
+    expect(h.count('GroupDropped')).toBe(0);
   });
 
   it('a resumable reset waits for the subgroup to reopen', () => {
